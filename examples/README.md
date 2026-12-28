@@ -19,7 +19,7 @@ Enter the path to your trusted RavenBSD toolchain `.tgz` when prompted.
 make install
 ```
 
-If needed, add `~/.local/bin` to your `PATH` as shown by the installer.
+The installer checks both commands and prints their paths on success.
 
 ## 3. Build the application
 

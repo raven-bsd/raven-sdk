@@ -33,6 +33,7 @@ verify() (
     prefix=$1
     [ -x "$prefix/bin/cargo" ] && [ -x "$prefix/bin/rustc" ] || exit 1
     probe=$(mktemp -d "$home/check.XXXXXX") || exit 1
+    printf 'raven-sdk:check\n' > "$probe/.raven-sdk-owned" || exit 1
     cd "$probe" || exit 1
     mkdir src || exit 1
     printf '[package]\nname="sdk-probe"\nversion="0.1.0"\nedition="2024"\n[workspace]\n' > Cargo.toml || exit 1
@@ -95,6 +96,7 @@ if [ -n "${TOOLCHAIN:-}" ] && [ -f "$current/.files" ] && [ "$(cat "$current/.di
     exit 0
 fi
 prefix=$(mktemp -d "$home/toolchain.XXXXXX")
+printf 'raven-sdk:toolchain\n' > "$prefix/.raven-sdk-owned"
 tar --no-same-owner -xzf "$archive" -C "$prefix" || fail 'Cannot extract toolchain.'
 verify "$prefix" || fail 'Archive must include working RavenBSD Cargo, both application sysroots and linker drivers.'
 printf '%s\n' "$archive" > "$prefix/.archive"

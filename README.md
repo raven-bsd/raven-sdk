@@ -75,9 +75,34 @@ make clippy     # cargo clippy --locked --workspace --all-targets -- -D warnings
 make install    # install both commands to $(PREFIX)/bin
 ```
 
-`make install` defaults to `~/.local/bin` and supports `PREFIX` and `DESTDIR`.
+`make install` runs setup automatically and defaults to `~/.local/bin`.
+Repeat it to check the toolchain and restore missing commands. Unchanged
+commands are reused. The installer records their checksums in
+`~/.local/bin/.raven-sdk.sha256` (or the selected `BINDIR`).
+It verifies both commands resolve to the installed files on `PATH` and start
+with `--help`. A missing or shadowed command fails the target. For a staged
+package (`DESTDIR`), it checks executable files without running them.
 The release artifact is `target/release/raven-flash`; users do not need Rust or
 Cargo to run it.
+
+### Uninstall and reinstall
+
+```sh
+make uninstall DRY_RUN=1   # preview only
+make uninstall
+make install TOOLCHAIN=/path/to/raven-toolchain-1.97.1.tgz
+```
+
+Use the same `PREFIX`, `BINDIR` and `SDK_HOME` overrides as during installation.
+Uninstall removes both commands, their receipt, the active link, SDK-managed
+toolchains (including previous versions, libraries and sysroots), and setup
+probes. Repeating uninstall with nothing installed is safe. Unrecognised or
+modified commands stop removal before it starts. With `DESTDIR` only staged
+commands and their receipt are in scope.
+
+Keep the original `.tgz` outside the extracted toolchain directories. It is
+needed again after uninstall. The SDK checkout, project builds, images,
+overlays, shared Cargo caches, rustup and host packages are left alone.
 
 Runtime dependencies of the release executable: a compatible 64-bit Linux
 system with glibc, `libgcc_s.so.1`, `libblkid.so.1`, procfs, sysfs, udev data under `/run/udev`,

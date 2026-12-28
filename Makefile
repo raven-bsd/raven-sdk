@@ -11,6 +11,7 @@ SDK_CARGO = $(if $(shell test -x "$(SDK_HOME)/current/bin/cargo" && echo yes),$(
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 DESTDIR ?=
+DRY_RUN ?= 0
 REAL_IMAGE ?=
 
 .PHONY: help setup all build release test nextest clippy fmt fmt-check check install local-install uninstall verify-real-image
@@ -45,17 +46,19 @@ fmt-check:
 
 check: clippy test
 
-install: release
-	@install -d "$(DESTDIR)$(BINDIR)"
-	@install -m 0755 target/release/raven-flash scripts/raven-sdk "$(DESTDIR)$(BINDIR)/"
-	@echo "Installed raven-sdk and raven-flash in $(DESTDIR)$(BINDIR)"
-	@case ":$$PATH:" in *":$(BINDIR):"*) ;; *) echo 'Add to your shell profile: export PATH="$(BINDIR):$$PATH"' ;; esac
+ifeq ($(strip $(DESTDIR)),)
+install: setup
+endif
+install:
+	@$(MAKE) --no-print-directory release
+	@bash scripts/sdk-files.sh install "$(BINDIR)" "$(DESTDIR)"
+	@sh scripts/verify-install.sh "$(BINDIR)" "$(DESTDIR)"
 
 local-install:
 	@$(MAKE) --no-print-directory install PREFIX="$(HOME)/.local"
 
 uninstall:
-	@rm -f "$(DESTDIR)$(BINDIR)/raven-flash" "$(DESTDIR)$(BINDIR)/raven-sdk"
+	@bash scripts/sdk-files.sh uninstall "$(BINDIR)" "$(DESTDIR)" "$(DRY_RUN)"
 
 # Focused end-to-end composition check against a copy of a real release image.
 # Usage: make verify-real-image REAL_IMAGE=/path/to/ravenbsd.img

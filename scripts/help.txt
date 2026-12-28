@@ -6,9 +6,9 @@ group:Build
 build|Build the host workspace (alias: all)
 release|Build the optimised image composer and flasher
 group:Installation
-install|Install raven-sdk and raven-flash (PREFIX=~/.local)
+install|Set up and install both tools (PREFIX=~/.local)
 local-install|Install both commands under ~/.local/bin
-uninstall|Remove installed commands, retaining the toolchain
+uninstall|Remove SDK tools and toolchains (DRY_RUN=1 previews)
 group:Test
 check|Run Clippy and nextest
 test|Run workspace tests with nextest (alias: nextest)
