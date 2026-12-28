@@ -24,6 +24,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::app::{
     ActionItem, App, BrowserKind, BrowserPurpose, ControlId, Modal, ProgressState, Screen, YesNo,
 };
+use super::chrome;
 use super::theme::{DashboardTheme, gradient};
 
 fn glyph<'a>(ascii: bool, unicode: &'a str, ascii_glyph: &'a str) -> &'a str {
@@ -54,14 +55,18 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     if body.width < 18 || body.height < 3 {
         return;
     }
+    let is_main = matches!(app.screen, Screen::Main);
+    let layout = chrome::WindowLayout::new(canvas, body, is_main, is_main);
+    if let Some(tabs) = layout.tabs {
+        chrome::render_tab_strip(buf, tabs, app);
+    }
     let hints = match app.screen {
         Screen::Main if app.saved_copy.is_some() && !app.direct_custom() => {
-            " s use saved image  Tab focus  Enter select  r refresh/unmount  v details  q quit "
+            " s use saved image  Tab focus  ←→ tabs  Enter activate  r refresh/unmount  v details  q quit "
                 .to_owned()
         }
         Screen::Main => {
-            " q quit  Tab focus  ↑↓ select  Enter open  F1 help  v details  r refresh/unmount "
-                .to_owned()
+            " q quit  Tab focus  ←→ tabs  ↑↓ select  Enter activate  F1 help  v details ".to_owned()
         }
         Screen::Browser => {
             " Enter open/select  ← parent  p path  r refresh  Esc back  F1 help ".to_owned()
@@ -71,16 +76,16 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     };
     put(
         buf,
-        body.x,
-        body.bottom() - 1,
-        body.width,
+        layout.footer.x,
+        layout.footer.y,
+        layout.footer.width,
         &hints,
         Style::new().fg(theme.muted),
     );
-    let body = Rect {
-        height: body.height - 1,
-        ..body
-    };
+    if let Some(action) = layout.action {
+        chrome::render_action_hint(buf, action, app, "");
+    }
+    let body = layout.content;
     if body.height < 1 {
         return;
     }
@@ -1753,6 +1758,8 @@ fn render_title(buf: &mut Buffer, area: Rect, app: &App) {
         Screen::Preview => "preview".into(),
         Screen::Progress => "deploy".into(),
     };
+    let context =
+        chrome::shorten_suffix(&context, usize::from(area.width.saturating_sub(16)).max(4));
     let mut segments = vec![
         (" Raven Flash ".to_owned(), first, theme.fg),
         (

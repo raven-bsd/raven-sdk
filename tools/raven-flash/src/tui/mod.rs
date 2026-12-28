@@ -5,6 +5,7 @@
 //! ratatui-glamour, raven-theme and the shared visual helpers.
 
 pub mod app;
+pub mod chrome;
 pub mod render;
 pub mod theme;
 

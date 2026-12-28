@@ -25,11 +25,35 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
-fn render_app(app: &App, width: u16, height: u16) -> String {
+fn render_terminal(app: &App, width: u16, height: u16) -> Terminal<TestBackend> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| render(frame, app)).unwrap();
-    buffer_text(&terminal)
+    terminal
+}
+
+fn render_app(app: &App, width: u16, height: u16) -> String {
+    buffer_text(&render_terminal(app, width, height))
+}
+
+fn tab_cell_style(terminal: &Terminal<TestBackend>, label: &str) -> ratatui::style::Style {
+    let buffer = terminal.backend().buffer();
+    let y = 1.min(buffer.area.bottom().saturating_sub(1));
+    for row in buffer.area.top()..buffer.area.bottom() {
+        for x in buffer.area.left()..buffer.area.right() {
+            let mut found = String::new();
+            for dx in 0..label.len() as u16 {
+                let Some(cell) = buffer.cell((x + dx, row)) else {
+                    break;
+                };
+                found.push_str(cell.symbol());
+            }
+            if found == label && y == row {
+                return buffer.cell((x, row)).unwrap().style();
+            }
+        }
+    }
+    panic!("tab {label} not found");
 }
 
 #[test]
@@ -322,6 +346,90 @@ fn ascii_mode_and_small_terminals_never_panic() {
     assert!(text.contains("Are you sure you want to quit?"));
     let _ = render_app(&app, 30, 12);
     app.on_key(key(KeyCode::Esc));
+}
+
+#[test]
+fn tab_strip_layout_and_theme_reload_preserve_state() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.set_focus(ControlId::DeviceList);
+    app.on_key(key(KeyCode::Enter));
+    app.set_focus(ControlId::Flash);
+    app.preview_selected = 2;
+    app.preview_scroll = 4;
+
+    for (width, height) in [(80, 24), (120, 40)] {
+        let text = render_app(&app, width, height);
+        assert_eq!(text.lines().count(), usize::from(height));
+        assert!(text.contains("Flash"));
+        assert!(text.contains("Customise"));
+        assert!(text.contains("/////"));
+        assert!(text.contains("Tab focus"));
+        assert!(text.contains("←→ tabs"));
+        let terminal = render_terminal(&app, width, height);
+        let flash = tab_cell_style(&terminal, "Flash");
+        let customise = tab_cell_style(&terminal, "Customise");
+        assert_ne!(flash.bg, customise.bg);
+        assert!(flash.add_modifier.contains(ratatui::style::Modifier::BOLD));
+        assert!(
+            !customise
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+    }
+
+    let before = tab_cell_style(&render_terminal(&app, 80, 24), "Flash");
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(app.tab, crate::tui::app::Tab::Customise);
+    let flash = tab_cell_style(&render_terminal(&app, 80, 24), "Flash");
+    let customise = tab_cell_style(&render_terminal(&app, 80, 24), "Customise");
+    assert_ne!(flash.bg, before.bg);
+    assert_ne!(flash.bg, customise.bg);
+    let state = (
+        app.tab,
+        app.focus(),
+        app.selected_device.clone(),
+        app.preview_scroll,
+        app.preview_selected,
+    );
+    app.theme.primary = ratatui::style::Color::Indexed(201);
+    let after = tab_cell_style(&render_terminal(&app, 80, 24), "Customise");
+    assert_ne!(after.fg, customise.fg);
+    assert_eq!(
+        (
+            app.tab,
+            app.focus(),
+            app.selected_device.clone(),
+            app.preview_scroll,
+            app.preview_selected,
+        ),
+        state
+    );
+}
+
+#[test]
+fn narrow_resizes_never_underflow_or_overflow_frame() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.ascii = true;
+    for (width, height) in [
+        (1, 1),
+        (4, 2),
+        (10, 4),
+        (18, 6),
+        (20, 8),
+        (40, 12),
+        (80, 24),
+        (120, 40),
+    ] {
+        let text = render_app(&app, width, height);
+        assert_eq!(text.lines().count(), usize::from(height));
+        for line in text.lines() {
+            assert!(line.chars().count() <= usize::from(width));
+        }
+    }
 }
 
 #[test]
