@@ -568,3 +568,234 @@ fn refuse_ambiguous_reader_identity() {
     assert!(unique(&[first.clone(), other]).is_err());
     assert!(unique(&[first]).is_ok());
 }
+
+fn stick_evidence() -> UsbStickEvidence {
+    UsbStickEvidence {
+        vendor_id: "1234".into(),
+        product_id: "5678".into(),
+        model: "Reviewed Flash".into(),
+        serial: "RVFLASH-0001".into(),
+        id_type_disk: true,
+        usb_storage_driver: true,
+        mass_storage_interface: true,
+        thumb: true,
+        conflicts: Vec::new(),
+    }
+}
+
+fn stick_card(evidence: UsbStickEvidence) -> Card {
+    let mut card = card();
+    card.name = "sdb".into();
+    card.dev = "8:16".into();
+    card.path = "/sys/devices/pci0000:00/usb1/1-1/host1/target1:0:0/1:0:0:0/block/sdb".into();
+    card.vendor = "Reviewed".into();
+    card.model = "Reviewed Flash".into();
+    card.serial = "RVFLASH-0001".into();
+    card.medium = Medium::UsbStick;
+    card.usb_stick = Some(evidence);
+    card.children.clear();
+    card
+}
+
+#[test]
+fn evidence_classifier_covers_sd_readers_sticks_and_lookalikes() {
+    let active = BTreeSet::new();
+    // Native SD and the existing supported reader rules stay positive.
+    assert!(eligible(&card(), &active).is_ok());
+    let sd = format!("{DISK}\nE:ID_DRIVE_FLASH_SD=1");
+    let single = &slots()[1..2];
+    assert!(reader(&sd, PARENT, "000000001209", single, "8:32").is_ok());
+    assert!(reader(DISK, PARENT, "000000001209", single, "8:32").is_err());
+    let mut empty = slots();
+    empty[1].sectors = 0;
+    assert!(reader(DISK, PARENT, "000000001209", &empty, "8:32").is_err());
+    let mut ambiguous = slots();
+    ambiguous[2].sectors = 1;
+    assert!(reader(DISK, PARENT, "000000001209", &ambiguous, "8:32").is_err());
+
+    let policy = [ReviewedUsbStick {
+        vendor_id: "1234",
+        product_id: "5678",
+        model: "Reviewed Flash",
+        serial_prefix: "RVFLASH-",
+        required_property: "ID_DRIVE_THUMB=1",
+    }];
+    let evidence = stick_evidence();
+    assert!(classify_usb_stick(&evidence, &policy).is_ok());
+    let stick = stick_card(evidence.clone());
+    assert!(classify_evidence(&stick, &active, &policy).is_ok());
+    // No reviewed hardware fixture exists in the default policy: unknown
+    // sticks stay excluded rather than gaining a general USB allow rule.
+    assert!(classify_evidence(&stick, &active, REVIEWED_USB_STICKS).is_err());
+    assert!(eligible(&stick, &active).is_err());
+
+    // Transport, removable, capacity, vendor or product strings alone never suffice.
+    let mut bare = evidence.clone();
+    bare.thumb = false;
+    bare.id_type_disk = false;
+    assert!(classify_usb_stick(&bare, &policy).is_err());
+    let mut no_flags = evidence.clone();
+    no_flags.usb_storage_driver = false;
+    assert!(classify_usb_stick(&no_flags, &policy).is_err());
+    let mut no_thumb = evidence.clone();
+    no_thumb.thumb = false;
+    assert!(classify_usb_stick(&no_thumb, &policy).is_err());
+    let mut wrong_serial = evidence.clone();
+    wrong_serial.serial = "OTHER-1".into();
+    assert!(classify_usb_stick(&wrong_serial, &policy).is_err());
+    let mut lookalike = evidence.clone();
+    lookalike.conflicts.push("model contains ssd".into());
+    assert!(classify_usb_stick(&lookalike, &policy).is_err());
+    let mut bridge = card();
+    bridge.path = "/sys/devices/pci0000:00/usb1/1-1/host1/target1:0:0/1:0:0:0/block/sdb".into();
+    bridge.medium = Medium::UsbStick;
+    bridge.usb_stick = Some(UsbStickEvidence {
+        model: "SATA SSD Bridge".into(),
+        conflicts: vec!["model contains ssd".into()],
+        ..evidence
+    });
+    assert!(classify_evidence(&bridge, &active, &policy).is_err());
+}
+
+#[test]
+fn excluded_storage_fixtures_fail_closed_without_opening_devices() {
+    let policy: &[ReviewedUsbStick] = &[];
+    let active = BTreeSet::new();
+    for tag in [
+        "virtual/block/dm-0",
+        "pci/nvme",
+        "pci/ata1",
+        "platform/host/sas",
+        "pci/iscsi/session4",
+        "fc_host",
+        "virtio",
+        "virtual/block/nbd0",
+        "virtual/block/md0",
+    ] {
+        let mut card = card();
+        card.path = format!("/sys/devices/{tag}");
+        assert!(classify_evidence(&card, &active, policy).is_err(), "{tag}");
+    }
+    let mutates: [fn(&mut Card); 10] = [
+        |card| card.read_only = true,
+        |card| card.removable = false,
+        |card| card.serial = "000".into(),
+        |card| card.children[0].busy = true,
+        |card| {
+            card.children[0].signature = "LVM2_member".into();
+            card.children[0].busy = true;
+        },
+        |card| {
+            card.children[0].signature = "linux_raid_member".into();
+            card.children[0].busy = true;
+        },
+        |card| card.whole.busy = true,
+        |card| card.medium = Medium::Unknown,
+        |card| {
+            card.medium = Medium::UsbStick;
+            card.path =
+                "/sys/devices/pci0000:00/usb1/1-1/host1/target1:0:0/1:0:0:0/block/sdb".into();
+            card.usb_stick = None;
+        },
+        |card| card.vendor.clear(),
+    ];
+    for mutate in mutates {
+        let mut card = card();
+        mutate(&mut card);
+        assert!(classify_evidence(&card, &active, policy).is_err());
+    }
+    let active = BTreeSet::from(["179:8".into(), "179:9".into()]);
+    assert!(classify_evidence(&card(), &active, policy).is_err());
+    let layered = BTreeSet::from(["253:0".into(), "179:8".into()]);
+    assert!(classify_evidence(&card(), &layered, policy).is_err());
+}
+
+#[test]
+fn passive_eacces_inventory_lists_mounted_and_unmounted_cards_once_without_prompt() {
+    let mut mounted_card = card();
+    mounted_card.mounts = mounted(DESKTOP, &[]).unwrap();
+    let unmounted_card = card();
+    let mut probes = 0usize;
+    let result = passive_inventory(vec![mounted_card, unmounted_card], |_| {
+        probes += 1;
+        Err(io::Error::from_raw_os_error(libc::EACCES).into())
+    });
+    assert_eq!(probes, 2);
+    assert_eq!(result.devices.len(), 2);
+    assert_eq!(result.snapshots.len(), 2);
+    assert_eq!(result.notices.len(), 2);
+    assert!(result.notes.is_empty(), "EACCES is not a repeated banner");
+    assert!(result.snapshots[0].mount_state.is_mounted());
+    assert_eq!(
+        result.snapshots[1].mount_state,
+        crate::media::MountState::Unmounted
+    );
+    assert_eq!(result.snapshots[0].vendor.as_deref(), Some("0x11"));
+    assert_eq!(result.snapshots[0].capacity_bytes, Some(16 << 30));
+    assert!(
+        result
+            .snapshots
+            .iter()
+            .all(|snapshot| snapshot.eligibility.is_provisional())
+    );
+    assert!(
+        result
+            .devices
+            .iter()
+            .all(|device| device.card.is_none() && device.authorized_identity().is_none())
+    );
+    let error = crate::flash_bytes(&result.devices[0], &[1u8; 512], None, &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("no live Linux handle"));
+    assert_eq!(
+        result.notices[0].device_path.as_deref(),
+        Some("/dev/mmcblk1")
+    );
+    assert_eq!(
+        result.notices[0].message,
+        "raw access denied; authorize an explicit operation for details"
+    );
+}
+
+#[test]
+fn passive_metadata_snapshot_has_explicit_units_and_separate_identities() {
+    let mut reader_card = card();
+    reader_card.name = "sdb".into();
+    reader_card.path =
+        "/sys/devices/pci0000:00/usb1/1-1/host1/target1:0:0/1:0:0:0/block/sdb".into();
+    reader_card.medium = Medium::UsbSd;
+    reader_card.vendor = "Genesys Logic".into();
+    reader_card.model = "All-in-One Cardreader".into();
+    reader_card.serial = "000000001209".into();
+    reader_card.usb_id = "05e3:0748".into();
+    reader_card.sector_size = 512;
+    reader_card.slots = slots();
+    let snapshot = snapshot_from_card(
+        &reader_card,
+        3,
+        crate::media::Eligibility::Provisional {
+            missing: vec!["raw access denied".into()],
+        },
+    );
+    assert_eq!(snapshot.generation, 3);
+    assert_eq!(snapshot.kind, crate::media::MediaKind::UsbCardReader);
+    assert_eq!(snapshot.partitions[0].start_lba, 2048);
+    assert_eq!(snapshot.partitions[0].sector_count, 8192);
+    assert_eq!(snapshot.partitions[0].sector_size_bytes, 512);
+    assert_eq!(snapshot.partitions[0].start_bytes, 2048 * 512);
+    assert_eq!(snapshot.partitions[0].size_bytes, 8192 * 512);
+    assert_eq!(snapshot.partitions[0].filesystem.as_deref(), Some("vfat"));
+    let reader = snapshot.reader.as_ref().unwrap();
+    assert_eq!(reader.serial.as_deref(), Some("000000001209"));
+    assert_eq!(reader.usb_identifier.as_deref(), Some("05e3:0748"));
+    assert_eq!(reader.slot_count, Some(4));
+    assert_eq!(
+        snapshot.identity.serial, None,
+        "medium identity stays separate"
+    );
+    assert_eq!(snapshot.identity.disk_sequence, Some(22));
+    assert_eq!(snapshot.logical_sector_size_bytes, Some(512));
+    assert_eq!(
+        format!("{:?}", snapshot.backend),
+        "BackendIdentity(<opaque>)"
+    );
+}

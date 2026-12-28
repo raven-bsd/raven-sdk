@@ -8,8 +8,11 @@
 //! (CLI, TUI and future GUI) enforces the same rules.
 
 mod linux;
+mod media;
 mod pipeline;
+mod simulated;
 mod transfer;
+mod watcher;
 
 #[cfg(test)]
 #[path = "lib_ut.rs"]
@@ -18,6 +21,7 @@ mod tests;
 pub use linux::{
     prepare_refresh, probe_identified_card, revalidate_identity, unmount_identified_card,
 };
+pub use media::*;
 pub use pipeline::{
     DeployRequest, DeployResult, PipelineProgress, Stage, run_deploy, run_deploy_with,
 };
@@ -25,7 +29,9 @@ pub use raven_image::{
     FlashImage, ImageInfo, human_bytes, load_for_flash, open_image, verify_image,
 };
 pub use raven_overlay::plan_image;
+pub use simulated::{BackendCall, SimulatedBackend};
 pub use transfer::{TransferPhase, TransferPolicy, TransferProgress};
+pub use watcher::*;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
@@ -75,9 +81,16 @@ impl PartialEq for Device {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.path == other.path
+            && self.vendor == other.vendor
+            && self.model == other.model
             && self.capacity == other.capacity
             && self.serial == other.serial
             && self.disk_seq == other.disk_seq
+            && self.transport == other.transport
+            && self.mounted == other.mounted
+            && self.partitions == other.partitions
+            && self.card == other.card
+            && self.authorized_identity == other.authorized_identity
     }
 }
 
@@ -87,13 +100,6 @@ impl Device {
     /// Retain explicit user intent only across identical discovery snapshots.
     pub fn same_snapshot(&self, other: &Self) -> bool {
         self == other
-            && self.vendor == other.vendor
-            && self.model == other.model
-            && self.transport == other.transport
-            && self.mounted == other.mounted
-            && self.partitions == other.partitions
-            && self.card == other.card
-            && self.authorized_identity == other.authorized_identity
     }
 
     /// Full device fingerprint returned by a separate privileged probe, if required.
@@ -180,6 +186,68 @@ impl Device {
     }
 }
 
+impl Device {
+    /// Build a legacy display device from an immutable media snapshot.
+    ///
+    /// The result has no live backend handle, so the legacy write path refuses
+    /// it; a provisional snapshot can never be used as a write destination.
+    pub fn from_media_snapshot(snapshot: &MediaSnapshot) -> Self {
+        let serial = snapshot
+            .identity
+            .serial
+            .clone()
+            .or_else(|| {
+                snapshot
+                    .reader
+                    .as_ref()
+                    .and_then(|reader| reader.serial.clone())
+            })
+            .unwrap_or_default();
+        Self {
+            name: snapshot.name.clone(),
+            path: snapshot.path.clone(),
+            vendor: snapshot.vendor.clone().unwrap_or_default(),
+            model: snapshot.model.clone().unwrap_or_default(),
+            capacity: snapshot.capacity_bytes.unwrap_or(0),
+            serial,
+            disk_seq: snapshot.identity.disk_sequence.unwrap_or(0),
+            transport: snapshot
+                .transport
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
+            mounted: snapshot
+                .mounts
+                .iter()
+                .map(|mount| mount.mount_point.clone())
+                .collect(),
+            partitions: snapshot
+                .partitions
+                .iter()
+                .map(|partition| DevicePartition {
+                    path: partition.device_path.clone(),
+                    start_lba: partition.start_lba,
+                    sectors: partition.sector_count,
+                    signature: partition.filesystem.clone().unwrap_or_default(),
+                })
+                .collect(),
+            card: None,
+            authorized_identity: None,
+        }
+    }
+}
+
+impl From<&MediaSnapshot> for Device {
+    fn from(snapshot: &MediaSnapshot) -> Self {
+        Self::from_media_snapshot(snapshot)
+    }
+}
+
+impl From<MediaSnapshot> for Device {
+    fn from(snapshot: MediaSnapshot) -> Self {
+        Self::from_media_snapshot(&snapshot)
+    }
+}
+
 fn decimal_capacity(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
@@ -231,8 +299,8 @@ pub fn discover_devices(
     verbose: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<Vec<Device>> {
-    let cards = linux::discover(verbose, minimum_bytes, log)?;
-    Ok(cards.into_iter().map(Device::from).collect())
+    let snapshots = linux::discover(verbose, minimum_bytes, log)?;
+    Ok(snapshots.iter().map(Device::from_media_snapshot).collect())
 }
 
 /// Read-only TUI inventory. Probe failures are shown separately from eligible cards.
@@ -246,6 +314,14 @@ pub fn device_inventory_with(
     authorize: impl FnMut(&str, &str) -> Result<String>,
 ) -> Result<(Vec<Device>, Vec<String>)> {
     linux::inventory(minimum, authorize)
+}
+
+/// Return passive media snapshots and deduplicated notices without prompting,
+/// unmounting or selecting a destination.
+pub fn passive_media_inventory(
+    minimum: u64,
+) -> Result<(Vec<MediaSnapshot>, Vec<MediaNotice>, Vec<String>)> {
+    linux::media_inventory_live(minimum)
 }
 
 /// Validate the exact device-path confirmation.

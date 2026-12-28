@@ -18,6 +18,7 @@ use std::{
 enum Medium {
     Sd(String),
     UsbSd,
+    UsbStick,
     #[default]
     Unknown,
 }
@@ -42,6 +43,19 @@ struct Node {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+struct UsbStickEvidence {
+    vendor_id: String,
+    product_id: String,
+    model: String,
+    serial: String,
+    id_type_disk: bool,
+    usb_storage_driver: bool,
+    mass_storage_interface: bool,
+    thumb: bool,
+    conflicts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Card {
     pub name: String,
     dev: String,
@@ -56,6 +70,8 @@ pub struct Card {
     usb_id: String,
     removable: bool,
     read_only: bool,
+    sector_size: u32,
+    usb_stick: Option<UsbStickEvidence>,
     whole: Node,
     table: String,
     children: Vec<Node>,
@@ -81,13 +97,152 @@ fn unused(node: &Node, active: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn eligible(card: &Card, active: &BTreeSet<String>) -> Result<()> {
+/// Reviewed positive USB flash-drive evidence.
+///
+/// No verified hardware fixture exists in this SDK checkout, so the default
+/// policy is intentionally empty. Unknown USB sticks remain excluded; only
+/// an explicit reviewed VID/PID + model + serial prefix + corroborating
+/// descriptor entry can grant eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewedUsbStick {
+    vendor_id: &'static str,
+    product_id: &'static str,
+    model: &'static str,
+    serial_prefix: &'static str,
+    required_property: &'static str,
+}
+
+const REVIEWED_USB_STICKS: &[ReviewedUsbStick] = &[];
+
+impl UsbStickEvidence {
+    fn has_property(&self, property: &str) -> bool {
+        match property {
+            "ID_DRIVE_THUMB=1" => self.thumb,
+            _ => false,
+        }
+    }
+}
+
+fn usb_stick_evidence(
+    info: &str,
+    parent: &str,
+    serial: &str,
+    model: &str,
+    vendor_id: &str,
+    product_id: &str,
+) -> UsbStickEvidence {
+    let combined = format!("{info}\n{parent}");
+    let has = |value: &str| combined.lines().any(|line| line == value);
+    let property = |key: &str| {
+        combined
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut conflicts = Vec::new();
+    for tag in [
+        "E:ID_ATA=1",
+        "E:ID_CDROM=1",
+        "E:ID_DRIVE_EXTERNAL=1",
+        "E:ID_DRIVE_FLASH_CF=1",
+        "E:ID_DRIVE_FLASH_MS=1",
+        "E:ID_DRIVE_FLASH_SM=1",
+        "E:ID_DRIVE_FLASH_XD=1",
+    ] {
+        if has(tag) {
+            conflicts.push(tag.into());
+        }
+    }
+    if combined.lines().any(|line| line.starts_with("E:ID_NVME")) {
+        conflicts.push("ID_NVME".into());
+    }
+    let lower = model.to_ascii_lowercase();
+    for token in [
+        "ssd",
+        "nvme",
+        "sata",
+        "hdd",
+        "harddisk",
+        "hard disk",
+        "enclosure",
+    ] {
+        if lower.contains(token) {
+            conflicts.push(format!("model contains {token}"));
+        }
+    }
+    UsbStickEvidence {
+        vendor_id: vendor_id.to_owned(),
+        product_id: product_id.to_owned(),
+        model: model.to_owned(),
+        serial: serial.to_owned(),
+        id_type_disk: property("E:ID_TYPE=") == "disk",
+        usb_storage_driver: property("E:ID_USB_DRIVER=") == "usb-storage",
+        mass_storage_interface: property("E:ID_USB_INTERFACES=").contains(":080650:"),
+        thumb: has("E:ID_DRIVE_THUMB=1"),
+        conflicts,
+    }
+}
+
+fn classify_usb_stick(evidence: &UsbStickEvidence, reviewed: &[ReviewedUsbStick]) -> Result<()> {
+    ensure!(
+        !evidence.vendor_id.is_empty()
+            && !evidence.product_id.is_empty()
+            && !evidence.model.is_empty()
+            && !evidence.serial.is_empty(),
+        "incomplete USB flash-drive identity"
+    );
+    ensure!(
+        evidence.conflicts.is_empty(),
+        "conflicting USB storage classification: {}",
+        evidence.conflicts.join(", ")
+    );
+    ensure!(
+        evidence.id_type_disk && evidence.usb_storage_driver && evidence.mass_storage_interface,
+        "not a direct USB mass-storage device"
+    );
+    ensure!(
+        evidence
+            .serial
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            && !evidence
+                .serial
+                .trim_start_matches("0x")
+                .chars()
+                .all(|c| c == '0'),
+        "incomplete USB flash-drive serial identity"
+    );
+    ensure!(
+        evidence.thumb,
+        "missing corroborating USB thumb-drive descriptor"
+    );
+    let matched = reviewed.iter().any(|rule| {
+        evidence.vendor_id.eq_ignore_ascii_case(rule.vendor_id)
+            && evidence.product_id.eq_ignore_ascii_case(rule.product_id)
+            && evidence.model.eq_ignore_ascii_case(rule.model)
+            && evidence.serial.starts_with(rule.serial_prefix)
+            && evidence.has_property(rule.required_property)
+    });
+    ensure!(
+        matched,
+        "no reviewed positive USB flash-drive hardware evidence"
+    );
+    Ok(())
+}
+
+fn classify_evidence(
+    card: &Card,
+    active: &BTreeSet<String>,
+    reviewed: &[ReviewedUsbStick],
+) -> Result<&'static str> {
     let path = &card.path;
     ensure!(
         path.starts_with("/sys/devices/")
             && ![
                 "virtual/", "iscsi", "session", "fc_host", "nvme", "/ata", "/sas", "virtio",
-                "/vmbus", "/xen", "/rport-"
+                "/vmbus", "/xen", "/rport-", "nfs", "cifs", "ceph", "rbd", "nbd", "drbd", "zram",
+                "loop"
             ]
             .iter()
             .any(|tag| path.contains(tag)),
@@ -112,22 +267,39 @@ fn eligible(card: &Card, active: &BTreeSet<String>) -> Result<()> {
                 .all(|c| c == '0'),
         "incomplete device identity"
     );
-    match &card.medium {
-        Medium::Sd(cid)
-            if path.contains("/mmc_host/")
-                && cid.len() == 32
-                && cid.bytes().all(|b| b.is_ascii_hexdigit())
-                && cid != &"0".repeat(32) => {}
-        Medium::UsbSd
-            if path.contains("/usb") && path.contains("/host") && path.contains("/target") => {}
-        _ => bail!("no positive SD media or supported SD reader identity"),
-    }
     ensure!(!active.contains(&card.dev), "whole device mounted or swap");
     unused(&card.whole, active)?;
     for part in &card.children {
         unused(part, active)?;
     }
-    Ok(())
+    match &card.medium {
+        Medium::Sd(cid)
+            if path.contains("/mmc_host/")
+                && cid.len() == 32
+                && cid.bytes().all(|b| b.is_ascii_hexdigit())
+                && cid != &"0".repeat(32) =>
+        {
+            Ok("sd")
+        }
+        Medium::UsbSd
+            if path.contains("/usb") && path.contains("/host") && path.contains("/target") =>
+        {
+            Ok("usb-sd-reader")
+        }
+        Medium::UsbStick if path.contains("/usb") => {
+            let evidence = card
+                .usb_stick
+                .as_ref()
+                .context("USB flash drive lacks positive evidence")?;
+            classify_usb_stick(evidence, reviewed)?;
+            Ok("usb-flash-drive")
+        }
+        _ => bail!("no positive SD media or supported SD reader identity"),
+    }
+}
+
+fn eligible(card: &Card, active: &BTreeSet<String>) -> Result<()> {
+    classify_evidence(card, active, REVIEWED_USB_STICKS).map(|_| ())
 }
 
 fn same(selected: &Card, current: Option<&Card>) -> Result<()> {
@@ -359,7 +531,13 @@ fn property<'a>(info: &'a str, prefix: &str) -> Option<&'a str> {
     info.lines().find_map(|line| line.strip_prefix(prefix))
 }
 
-fn reader(info: &str, parent: &str, serial: &str, slots: &[Slot], dev: &str) -> Result<()> {
+fn classify_reader(
+    info: &str,
+    parent: &str,
+    serial: &str,
+    slots: &[Slot],
+    dev: &str,
+) -> Result<()> {
     let has = |value: &str| info.lines().any(|line| line == value);
     for db in [info, parent] {
         ensure!(
@@ -441,6 +619,10 @@ fn reader(info: &str, parent: &str, serial: &str, slots: &[Slot], dev: &str) -> 
     Ok(())
 }
 
+fn reader(info: &str, parent: &str, serial: &str, slots: &[Slot], dev: &str) -> Result<()> {
+    classify_reader(info, parent, serial, slots, dev)
+}
+
 // Walk only the selected SCSI target. All logical units must be real,
 // directly attached disks on the same USB mass-storage interface.
 fn reader_slots(sys: &Path, usb: &Path) -> Result<Vec<Slot>> {
@@ -505,6 +687,7 @@ fn inspect(name: &str) -> Result<Card> {
     let path = sys.to_str().context("invalid sysfs path")?.to_owned();
     let mut slots = Vec::new();
     let mut usb_id = String::new();
+    let mut usb_stick = None;
     let (medium, vendor, model, serial) = if path.contains("/mmc_host/")
         && attr(&sys, "device/type")? == "SD"
     {
@@ -525,23 +708,41 @@ fn inspect(name: &str) -> Result<Card> {
             .find(|p| p.join("idVendor").is_file() && p.join("idProduct").is_file())
             .context("no USB parent")?;
         let serial = attr(usb, "serial")?;
-        usb_id = format!("{}:{}", attr(usb, "idVendor")?, attr(usb, "idProduct")?);
+        let vendor_id = attr(usb, "idVendor")?;
+        let product_id = attr(usb, "idProduct")?;
+        let vendor = attr(usb, "manufacturer")?;
+        let model = attr(&sys, "device/model")?;
+        usb_id = format!("{vendor_id}:{product_id}");
         let parent = fs::read_to_string(format!("/run/udev/data/c{}", attr(usb, "dev")?))
             .context("missing USB parent identity")?;
-        slots = reader_slots(&sys, usb)?;
-        reader(&info, &parent, &serial, &slots, &whole.dev)?;
-        ensure!(
-            slots
-                .iter()
-                .any(|s| s.dev == whole.dev && s.sectors == whole.len),
-            "reader media changed"
-        );
-        (
-            Medium::UsbSd,
-            attr(usb, "manufacturer")?,
-            attr(&sys, "device/model")?,
-            serial,
-        )
+        let reader_check: Result<Vec<Slot>> = (|| {
+            let slots = reader_slots(&sys, usb)?;
+            reader(&info, &parent, &serial, &slots, &whole.dev)?;
+            ensure!(
+                slots
+                    .iter()
+                    .any(|s| s.dev == whole.dev && s.sectors == whole.len),
+                "reader media changed"
+            );
+            Ok(slots)
+        })();
+        match reader_check {
+            Ok(reader_slots) => {
+                slots = reader_slots;
+                (Medium::UsbSd, vendor, model, serial)
+            }
+            Err(reader_error) => {
+                let evidence =
+                    usb_stick_evidence(&info, &parent, &serial, &model, &vendor_id, &product_id);
+                classify_usb_stick(&evidence, REVIEWED_USB_STICKS).map_err(|stick_error| {
+                    anyhow::anyhow!(
+                        "no corroborated USB card-reader or reviewed flash-drive identity: {reader_error}; {stick_error}"
+                    )
+                })?;
+                usb_stick = Some(evidence);
+                (Medium::UsbStick, vendor, model, serial)
+            }
+        }
     };
     let mut children = Vec::new();
     for entry in fs::read_dir(&sys)? {
@@ -576,12 +777,15 @@ fn inspect(name: &str) -> Result<Card> {
         usb_id,
         removable: attr(&sys, "removable")? == "1",
         read_only: attr(&sys, "ro")? != "0",
+        sector_size: u32::try_from(number(&sys, "queue/logical_block_size")?)
+            .context("sector size overflow")?,
+        usb_stick,
         whole,
         children,
         mounts: Vec::new(),
     };
     ensure!(
-        number(&sys, "queue/logical_block_size")? == 512 && number(&sys, "diskseq")? == seq,
+        card.sector_size == 512 && number(&sys, "diskseq")? == seq,
         "sector size or disk sequence changed"
     );
     card.mounts = active(&card)?;
@@ -697,25 +901,264 @@ fn scan(
     Ok(cards)
 }
 
-/// Discover eligible devices without printing. Diagnostics are sent to `log`.
+fn option_nonempty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn partition_index(name: &str, fallback: usize) -> u32 {
+    let digits: String = name
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value > 0)
+        .unwrap_or(fallback as u32)
+}
+
+fn snapshot_from_card(
+    card: &Card,
+    generation: u64,
+    eligibility: crate::media::Eligibility,
+) -> crate::media::MediaSnapshot {
+    use crate::media::{
+        InstallationInfo, MediaIdentity, MediaKind, MediaSnapshot, MountRecord, MountState,
+        PartitionSnapshot, ReaderIdentity,
+    };
+    let sector_size = if card.sector_size == 0 {
+        512
+    } else {
+        card.sector_size
+    };
+    let kind = match card.medium {
+        Medium::Sd(_) => MediaKind::SdCard,
+        Medium::UsbSd => MediaKind::UsbCardReader,
+        Medium::UsbStick => MediaKind::UsbFlashDrive,
+        Medium::Unknown => MediaKind::Unknown,
+    };
+    let (usb_vendor_id, usb_product_id) = card
+        .usb_id
+        .split_once(':')
+        .map_or((None, None), |(vendor, product)| {
+            (option_nonempty(vendor), option_nonempty(product))
+        });
+    let reader = match card.medium {
+        Medium::UsbSd => Some(ReaderIdentity {
+            manufacturer: option_nonempty(&card.vendor),
+            model: option_nonempty(&card.model),
+            usb_vendor_id: usb_vendor_id.clone(),
+            usb_product_id: usb_product_id.clone(),
+            usb_identifier: option_nonempty(&card.usb_id),
+            serial: option_nonempty(&card.serial),
+            slot_count: u8::try_from(card.slots.len()).ok(),
+        }),
+        Medium::UsbStick => Some(ReaderIdentity {
+            manufacturer: option_nonempty(&card.vendor),
+            model: option_nonempty(&card.model),
+            usb_vendor_id,
+            usb_product_id,
+            usb_identifier: option_nonempty(&card.usb_id),
+            serial: None,
+            slot_count: None,
+        }),
+        Medium::Sd(_) | Medium::Unknown => None,
+    };
+    let identity = MediaIdentity {
+        serial: match card.medium {
+            Medium::UsbSd => None,
+            _ => option_nonempty(&card.serial),
+        },
+        cid: match &card.medium {
+            Medium::Sd(cid) => option_nonempty(cid),
+            _ => None,
+        },
+        disk_sequence: (card.seq > 0).then_some(card.seq),
+    };
+    let mut mounts = Vec::new();
+    for mount in &card.mounts {
+        let device_name =
+            if let Some(node) = card.children.iter().find(|node| node.dev == mount.dev) {
+                node.name.clone()
+            } else if card.whole.dev == mount.dev {
+                card.whole.name.clone()
+            } else {
+                mount.dev.clone()
+            };
+        let file_system = card
+            .children
+            .iter()
+            .find(|node| node.dev == mount.dev)
+            .and_then(|node| option_nonempty(&node.signature));
+        mounts.push(MountRecord {
+            device_path: format!("/dev/{device_name}"),
+            mount_point: mount.path.clone(),
+            mount_id: Some(mount.id),
+            file_system,
+            read_only: None,
+        });
+    }
+    let mount_state =
+        MountState::from_points(card.mounts.iter().map(|mount| mount.path.clone()).collect());
+    let partitions = card
+        .children
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let part_mounts = card
+                .mounts
+                .iter()
+                .filter(|mount| mount.dev == node.dev)
+                .map(|mount| mount.path.clone())
+                .collect();
+            PartitionSnapshot {
+                device_path: format!("/dev/{}", node.name),
+                index: Some(partition_index(&node.name, index + 1)),
+                start_lba: node.start,
+                sector_count: node.len,
+                sector_size_bytes: sector_size,
+                start_bytes: node.start.saturating_mul(u64::from(sector_size)),
+                size_bytes: node.len.saturating_mul(u64::from(sector_size)),
+                filesystem: option_nonempty(&node.signature),
+                label: None,
+                mount_state: MountState::from_points(part_mounts),
+                read_only: None,
+            }
+        })
+        .collect();
+    let transport = card.transport();
+    MediaSnapshot {
+        name: card.name.clone(),
+        path: card.device_path(),
+        backend: crate::media::BackendIdentity::new(format!("linux:{}:{}", card.name, card.seq)),
+        generation,
+        kind,
+        vendor: option_nonempty(&card.vendor),
+        model: option_nonempty(&card.model),
+        transport: (transport != "unknown").then(|| transport.to_owned()),
+        capacity_bytes: (card.capacity > 0).then_some(card.capacity),
+        logical_sector_size_bytes: (sector_size > 0).then_some(sector_size),
+        read_only: Some(card.read_only),
+        identity,
+        reader,
+        mount_state,
+        mounts,
+        partition_table: option_nonempty(&card.table),
+        partitions,
+        installation: InstallationInfo {
+            operating_system: None,
+            version: None,
+            architecture: None,
+            platform: None,
+            partition_table: option_nonempty(&card.table),
+        },
+        eligibility,
+    }
+}
+
+struct PassiveInventory {
+    devices: Vec<crate::Device>,
+    snapshots: Vec<crate::media::MediaSnapshot>,
+    notices: Vec<crate::media::MediaNotice>,
+    notes: Vec<String>,
+}
+
+// Passive inventory never calls an authorization callback, never unmounts and
+// never opens excluded hardware. Optional raw validation failing with EACCES
+// still yields one provisional metadata snapshot with a single retained notice.
+fn passive_inventory(
+    cards: Vec<Card>,
+    mut probe: impl FnMut(&mut Card) -> Result<()>,
+) -> PassiveInventory {
+    use crate::media::{BackendOperation, Eligibility, MediaNotice};
+    const GENERATION: u64 = 1;
+    let mut result = PassiveInventory {
+        devices: Vec::new(),
+        snapshots: Vec::new(),
+        notices: Vec::new(),
+        notes: Vec::new(),
+    };
+    for mut card in cards {
+        let path = card.device_path();
+        let before = card.clone();
+        let (card, eligibility, notice) = match probe(&mut card) {
+            Ok(()) => (
+                card,
+                Eligibility::Provisional {
+                    missing: Vec::new(),
+                },
+                None,
+            ),
+            Err(error) if permission_denied(&error) => {
+                let reason =
+                    "raw access denied; authorize an explicit operation for details".to_owned();
+                let notice = MediaNotice {
+                    device_path: Some(path.clone()),
+                    operation: BackendOperation::Details,
+                    generation: GENERATION,
+                    message: reason.clone(),
+                };
+                (
+                    before,
+                    Eligibility::Provisional {
+                        missing: vec![reason],
+                    },
+                    Some(notice),
+                )
+            }
+            Err(error) => {
+                result.notes.push(format!("{path}: {error:#}"));
+                continue;
+            }
+        };
+        let snapshot = snapshot_from_card(&card, GENERATION, eligibility);
+        let device = crate::Device::from_media_snapshot(&snapshot);
+        result.devices.push(device);
+        result.snapshots.push(snapshot);
+        if let Some(notice) = notice {
+            result.notices.push(notice);
+        }
+    }
+    result
+}
+
+pub(crate) fn media_inventory_live(
+    minimum: u64,
+) -> Result<(
+    Vec<crate::media::MediaSnapshot>,
+    Vec<crate::media::MediaNotice>,
+    Vec<String>,
+)> {
+    let cards = candidates(false, minimum, &mut |_| {})?;
+    let result = passive_inventory(cards, Card::probe);
+    Ok((result.snapshots, result.notices, result.notes))
+}
+
+/// Discover eligible devices passively without prompting or unmounting.
+/// Diagnostics are sent to `log` when verbose.
 pub(crate) fn discover(
     verbose: bool,
     minimum_bytes: u64,
     log: &mut dyn FnMut(&str),
-) -> Result<Vec<Card>> {
-    let mut cards = candidates(verbose, minimum_bytes, log)?;
-    cards.retain_mut(|card| match card.probe() {
-        Ok(()) => true,
-        Err(error) => {
-            if verbose {
-                for line in excluded(&card.name, Path::new(&card.path), &error) {
-                    log(&line);
-                }
+) -> Result<Vec<crate::media::MediaSnapshot>> {
+    let cards = candidates(verbose, minimum_bytes, log)?;
+    let result = passive_inventory(cards, Card::probe);
+    if verbose {
+        for notice in &result.notices {
+            if let Some(path) = &notice.device_path {
+                log(&format!("Provisional {path}: {}", notice.message));
             }
-            false
         }
-    });
-    Ok(cards)
+        for note in &result.notes {
+            log(note);
+        }
+    }
+    Ok(result.snapshots)
 }
 
 fn permission_denied(error: &anyhow::Error) -> bool {
@@ -724,15 +1167,17 @@ fn permission_denied(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
 }
 
-/// Return only fully probed destinations, plus separate non-selectable explanations.
+/// Return passive metadata destinations. Discovery never prompts or elevates.
 pub(crate) fn inventory(
     minimum: u64,
-    authorize: impl FnMut(&str, &str) -> Result<String>,
+    _authorize: impl FnMut(&str, &str) -> Result<String>,
 ) -> Result<(Vec<crate::Device>, Vec<String>)> {
     let cards = candidates(false, minimum, &mut |_| {})?;
-    Ok(probe_inventory(cards, Card::probe, inspect, authorize))
+    let result = passive_inventory(cards, Card::probe);
+    Ok((result.devices, result.notes))
 }
 
+#[allow(dead_code)]
 fn probe_inventory(
     cards: Vec<Card>,
     mut probe: impl FnMut(&mut Card) -> Result<()>,
@@ -1032,6 +1477,7 @@ impl Card {
         match self.medium {
             Medium::Sd(_) => "SD/MMC",
             Medium::UsbSd => "USB card reader",
+            Medium::UsbStick => "USB flash drive",
             Medium::Unknown => "unknown",
         }
     }
