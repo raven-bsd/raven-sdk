@@ -1224,7 +1224,6 @@ dependencies = [
 [[package]]
 name = "raven-proto-block"
 version = "0.1.0"
-source = "git+https://github.com/raven-bsd/ravenbsd.git?rev=6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5#6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5"
 
 [[package]]
 name = "raven-sdk-e2e"
@@ -1245,7 +1244,6 @@ dependencies = [
 [[package]]
 name = "raven-theme"
 version = "0.1.0"
-source = "git+https://github.com/raven-bsd/ravenbsd.git?rev=6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5#6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5"
 dependencies = [
  "serde",
  "toml",
@@ -1776,12 +1774,10 @@ checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 [[package]]
 name = "ufs-core"
 version = "0.1.0"
-source = "git+https://github.com/raven-bsd/ravenbsd.git?rev=6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5#6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5"
 
 [[package]]
 name = "ufs-mkfs"
 version = "0.1.0"
-source = "git+https://github.com/raven-bsd/ravenbsd.git?rev=6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5#6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5"
 dependencies = [
  "ufs-core",
 ]

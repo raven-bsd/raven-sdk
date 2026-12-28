@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Workspace metadata for the four unmodified portable crates.
+[workspace]
+resolver = "3"
+members = ["crates/*", "tools/ufs-mkfs"]
+
+[workspace.package]
+edition = "2024"
+license = "BSD-3-Clause"
+authors = ["Bo Maryniuk and RavenBSD contributors"]
+rust-version = "1.97.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

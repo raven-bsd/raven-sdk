@@ -3,8 +3,9 @@ Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors.
 Licensed under the BSD 3-Clause License (see LICENSE).
 
 The filesystem, partition, theme and original flasher implementations this
-workspace builds upon come from the RavenBSD repository, pinned in Cargo.lock
-to commit 6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5. Original SPDX headers and
+workspace builds upon come from the RavenBSD repository. vendor/ravenbsd
+contains raven-proto-block, raven-theme, ufs-core and ufs-mkfs from commit
+6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5. Original SPDX headers and
 copyright notices are retained. UFS code derives from NetBSD FFS under its
 BSD licence (see the headers in the pinned ufs-core crate).
 

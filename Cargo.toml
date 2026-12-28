@@ -3,6 +3,7 @@
 
 [workspace]
 resolver = "3"
+exclude = ["vendor/ravenbsd"]
 members = [
     "crates/raven-image",
     "crates/raven-overlay",
@@ -31,15 +32,11 @@ sha2 = "0.10"
 tempfile = "3"
 unicode-width = "0.2"
 
-# Portable filesystem, partition and theme crates from RavenBSD, pinned to a
-# published commit. The distributed executable embeds them; no checkout is
-# needed at runtime.
-ravenbsd = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5" }
-ufs-core = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "ufs-core" }
-ufs-inject = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "ufs-inject" }
-ufs-mkfs = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "ufs-mkfs" }
-raven-proto-block = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "raven-proto-block" }
-raven-theme = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "raven-theme", default-features = false }
+# Portable subset at 6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5 (see NOTICE).
+ufs-core = { path = "vendor/ravenbsd/crates/ufs-core" }
+ufs-mkfs = { path = "vendor/ravenbsd/tools/ufs-mkfs" }
+raven-proto-block = { path = "vendor/ravenbsd/crates/raven-proto-block" }
+raven-theme = { path = "vendor/ravenbsd/crates/raven-theme", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
