@@ -1847,7 +1847,9 @@ fn media_inspector_discards_stale_and_replaced_snapshots() {
 
     // Replacement at the same path closes the inspector and discards old data.
     let mut replacement = snapshot.clone();
-    replacement.identity.disk_sequence = Some(7);
+    replacement.eligibility = raven_flash_core::Eligibility::Provisional {
+        missing: vec!["replacement fixture".into()],
+    };
     replacement.generation = 9;
     app.apply_media_snapshots(vec![replacement], None);
     assert!(app.modal.is_none());

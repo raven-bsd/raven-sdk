@@ -889,6 +889,20 @@ impl App {
         snapshots: Vec<raven_flash_core::MediaSnapshot>,
         note: Option<String>,
     ) {
+        if let Some(captured) = &self.media_inspector_snapshot
+            && !snapshots
+                .iter()
+                .any(|snapshot| snapshot.same_snapshot(captured))
+        {
+            if matches!(self.modal, Some(Modal::MediaInfo { .. })) {
+                self.modal = None;
+                self.notice = Some("Media changed or removed; inspector closed.".into());
+            }
+            self.media_inspector_device = None;
+            self.media_inspector_snapshot = None;
+            self.media_files_preview_path = None;
+            self.invalidate_media_detail();
+        }
         let existing = self.devices.clone();
         self.media_snapshots = snapshots.clone();
         let devices = snapshots
