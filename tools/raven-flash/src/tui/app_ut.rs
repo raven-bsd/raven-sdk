@@ -39,7 +39,10 @@ fn only_explicit_card_refresh_requests_preparation() {
     let fixture = workspace(183, false);
     app.select_image(fixture.fixture.image.clone());
     let size = app.image_info().unwrap().size;
-    assert_eq!(app.take_discovery_request(), Some((size, false)));
+    assert!(
+        app.take_discovery_request().is_none(),
+        "opening an image must not request device access"
+    );
     press(&mut app, KeyCode::Char('r'));
     assert_eq!(app.take_discovery_request(), Some((size, true)));
     assert!(app.take_discovery_request().is_none());
@@ -425,6 +428,7 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
 #[test]
 fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card() {
     let (_workspace, mut app) = ready_app(true);
+    assert_eq!(app.take_discovery_request(), Some((0, false)));
     let original = app.image_info().unwrap().path.clone();
     activate_action(&mut app, ActionId::Save);
     let request = app.take_worker_request().unwrap();
@@ -456,10 +460,7 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     assert_eq!(app.selected_device, None);
     assert!(app.draft.overlays.is_empty() && app.draft.plan.is_none());
     assert!(app.take_worker_request().is_none());
-    assert_eq!(
-        app.take_discovery_request(),
-        Some((app.image_info().unwrap().size, false))
-    );
+    assert!(app.take_discovery_request().is_none());
     app.open_browser(BrowserPurpose::Image);
     let row = app
         .browser_state()
@@ -468,7 +469,7 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
         .iter()
         .find(|row| row.path == saved)
         .unwrap();
-    assert!(row.name.starts_with("[Custom] "));
+    assert_eq!(row.detail, "Customised");
     press(&mut app, KeyCode::Esc);
     app.set_devices(
         vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
@@ -753,7 +754,9 @@ fn help_and_diagnostics_modals_scroll_and_close() {
 fn output_location_can_be_edited_or_cleared() {
     let (workspace, mut app) = ready_app(false);
     activate_action(&mut app, ActionId::EditOutput);
-    assert!(matches!(app.modal, Some(Modal::InputText { .. })));
+    assert_eq!(app.screen, Screen::Browser);
+    assert_eq!(app.browser_state().unwrap().purpose, BrowserPurpose::Output);
+    press(&mut app, KeyCode::Char('p'));
     press_ctrl(&mut app, KeyCode::Char('u'));
     type_text(
         &mut app,
@@ -766,10 +769,13 @@ fn output_location_can_be_edited_or_cleared() {
             .to_string_lossy(),
     );
     press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
     assert!(app.draft.output.as_ref().unwrap().ends_with("edited.img"));
     activate_action(&mut app, ActionId::EditOutput);
+    press(&mut app, KeyCode::Char('p'));
     press_ctrl(&mut app, KeyCode::Char('u'));
     press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
     assert!(app.draft.output.is_none());
     assert!(
         !app.actions()
@@ -806,15 +812,17 @@ fn tabs_keep_independent_focus_and_start_on_browse() {
     press(&mut app, KeyCode::BackTab);
     assert_eq!(app.focus(), ControlId::BrowseImage);
 
-    // A modal editor owns Left/Right and Tab until it closes.
+    // The browser popup owns Left/Right and Tab until it closes.
     app.set_focus(ControlId::Output);
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.modal, Some(Modal::InputText { .. })));
+    assert_eq!(app.screen, Screen::Browser);
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.tab, Tab::Customise);
     assert_eq!(app.focus(), ControlId::Output);
-    assert!(matches!(app.modal, Some(Modal::InputText { .. })));
+    assert_eq!(app.screen, Screen::Browser);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Main);
 }
 
 #[test]
@@ -890,6 +898,129 @@ fn repeat_and_release_never_authorize_a_card_write() {
     assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
     assert!(app.take_worker_request().is_none());
     assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn browser_popup_uses_history_hides_sidecars_and_recovers_missing_recent() {
+    use crate::tui::history::{DirectorySlot, HistoryStore};
+
+    let fixture = workspace(183, true);
+    let images = tempfile::tempdir().unwrap();
+    let original = images.path().join("original.img");
+    fs::copy(&fixture.fixture.image, &original).unwrap();
+    let base_name = fixture.fixture.image.file_name().unwrap().to_str().unwrap();
+    let sha = fs::read_to_string(
+        fixture
+            .fixture
+            .image
+            .with_file_name(format!("{base_name}.sha256")),
+    )
+    .unwrap();
+    fs::write(
+        images.path().join("original.img.sha256"),
+        sha.replace(base_name, "original.img"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture.fixture.image.with_extension("manifest.json"),
+        images.path().join("original.manifest.json"),
+    )
+    .unwrap();
+    let custom = images.path().join("custom.img");
+    fs::copy(&fixture.fixture.image, &custom).unwrap();
+    fs::write(
+        images.path().join("custom.manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "raven-sdk-composed-image",
+            "developer_modified": true,
+            "image_name": "custom.img",
+            "sha256": "a".repeat(64),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let missing = images.path().join("missing.img");
+    fs::copy(&fixture.fixture.image, &missing).unwrap();
+
+    let state = tempfile::tempdir().unwrap();
+    let mut app = base_app();
+    app.history = HistoryStore::load(Some(state.path().join("state")));
+    app.open_browser(BrowserPurpose::Image);
+    press(&mut app, KeyCode::Char('p'));
+    press_ctrl(&mut app, KeyCode::Char('u'));
+    type_text(&mut app, &images.path().to_string_lossy());
+    press(&mut app, KeyCode::Enter);
+    let browser = app.browser_state().unwrap();
+    let names: Vec<&str> = browser
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert!(!names.iter().any(|name| name.contains(".sha256")));
+    assert!(!names.iter().any(|name| name.contains("manifest.json")));
+    let detail = |path: &Path| {
+        browser
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.detail.as_str())
+            .unwrap()
+    };
+    assert_eq!(detail(&original), "Original");
+    assert_eq!(detail(&custom), "Customised");
+    assert_eq!(detail(&missing), "Missing sidecar");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Main);
+
+    let gone = images.path().join("gone.img");
+    app.history.remember_image(&gone);
+    app.history
+        .set_directory(DirectorySlot::Image, images.path());
+    app.history.remember_image(&original);
+    app.open_browser(BrowserPurpose::Image);
+    let browser = app.browser_state().unwrap();
+    let recent: Vec<&BrowserEntry> = browser
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == BrowserKind::Recent)
+        .collect();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].path, original);
+    assert_eq!(recent[0].detail, "Original");
+    assert_eq!(recent[1].path, gone);
+    assert_eq!(recent[1].detail, "Missing");
+    assert_eq!(
+        browser.selected, 0,
+        "newest recent image starts highlighted"
+    );
+
+    let gone_index = app
+        .browser
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|entry| entry.path == gone)
+        .unwrap();
+    app.browser.as_mut().unwrap().selected = gone_index;
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Browser);
+    assert!(
+        app.browser
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unavailable")
+    );
+
+    app.open_browser(BrowserPurpose::Image);
+    press(&mut app, KeyCode::Char('~'));
+    assert_eq!(
+        app.browser_state().unwrap().current_dir,
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+    );
 }
 
 #[test]

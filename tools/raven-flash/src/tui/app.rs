@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::history::{DirectorySlot, History, HistoryStore};
 use super::theme::DashboardTheme;
 
 /// Which top-level screen is active.
@@ -104,11 +105,15 @@ pub enum BrowserPurpose {
     Image,
     /// Choose an overlay directory.
     Overlay,
+    /// Choose an output image path.
+    Output,
 }
 
 /// Browser row kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserKind {
+    /// Recently opened or composed image.
+    Recent,
     /// Parent directory navigation.
     Parent,
     /// Select the opened directory itself as an overlay.
@@ -130,6 +135,8 @@ pub struct BrowserEntry {
     pub kind: BrowserKind,
     /// Size in bytes for files.
     pub size: u64,
+    /// Lightweight untrusted hint or classification.
+    pub detail: String,
 }
 
 /// Interactive filesystem browser state.
@@ -239,11 +246,6 @@ pub enum Modal {
         /// Selected button (defaults to No).
         choice: YesNo,
     },
-    /// Text input (output path).
-    InputText {
-        /// Current input buffer.
-        value: String,
-    },
     /// Exact device-path confirmation bound to the selected snapshot.
     ConfirmDevice {
         /// Explicitly selected device snapshot.
@@ -301,6 +303,8 @@ pub struct App {
     pub image_error: Option<String>,
     /// Staged Customise edits.
     pub draft: Draft,
+    /// Per-user browser history and recent images.
+    pub history: HistoryStore,
     /// Eligible devices from the last discovery.
     pub devices: Vec<Device>,
     /// Highlighted device row (not destructive).
@@ -366,6 +370,7 @@ impl App {
             loaded_image: None,
             image_error: None,
             draft: Draft::default(),
+            history: HistoryStore::from_default(),
             devices: Vec::new(),
             device_highlight: 0,
             selected_device: None,
@@ -565,8 +570,11 @@ impl App {
 
     fn set_image(&mut self, opened: OpenedImage) {
         self.draft.output = default_output_for(&opened.info.path);
-        self.pending_discovery = Some((opened.info.size, false));
         self.notice = Some(format!("Selected image {}", opened.info.path.display()));
+        self.history.remember_image(&opened.info.path);
+        if let Some(parent) = opened.info.path.parent() {
+            self.history.set_directory(DirectorySlot::Image, parent);
+        }
         self.loaded_image = Some(opened);
         self.image_error = None;
         self.recompute_plan();
@@ -686,7 +694,17 @@ impl App {
 
     /// Open the filesystem browser for an image or overlay directory.
     pub fn open_browser(&mut self, purpose: BrowserPurpose) {
-        let current_dir = match purpose {
+        let slot = match purpose {
+            BrowserPurpose::Image => DirectorySlot::Image,
+            BrowserPurpose::Overlay => DirectorySlot::Overlay,
+            BrowserPurpose::Output => DirectorySlot::Output,
+        };
+        let remembered = self
+            .history
+            .directory(slot)
+            .map(Path::to_path_buf)
+            .filter(|path| path.is_dir());
+        let current_dir = remembered.unwrap_or_else(|| match purpose {
             BrowserPurpose::Image => self
                 .image_info()
                 .map(|info| &info.path)
@@ -701,7 +719,20 @@ impl App {
                 .filter(|path| path.is_dir())
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("/")),
-        };
+            BrowserPurpose::Output => self
+                .draft
+                .output
+                .as_ref()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+                .filter(|path| path.is_dir())
+                .or_else(|| {
+                    self.image_info()
+                        .and_then(|info| info.path.parent().map(Path::to_path_buf))
+                })
+                .filter(|path| path.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/")),
+        });
         let mut browser = Browser {
             purpose,
             current_dir,
@@ -710,7 +741,17 @@ impl App {
             path_input: None,
             error: None,
         };
-        refresh_browser_entries(&mut browser);
+        refresh_browser_entries(&mut browser, self.history.history());
+        let first_recent = if purpose == BrowserPurpose::Image {
+            browser
+                .entries
+                .iter()
+                .position(|entry| entry.kind == BrowserKind::Recent)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        browser.selected = first_recent;
         self.browser = Some(browser);
         self.screen = Screen::Browser;
     }
@@ -718,6 +759,18 @@ impl App {
     fn close_browser(&mut self) {
         self.browser = None;
         self.screen = Screen::Main;
+    }
+
+    fn remember_browser_directory(&mut self, path: &Path) {
+        let Some(purpose) = self.browser.as_ref().map(|browser| browser.purpose) else {
+            return;
+        };
+        let slot = match purpose {
+            BrowserPurpose::Image => DirectorySlot::Image,
+            BrowserPurpose::Overlay => DirectorySlot::Overlay,
+            BrowserPurpose::Output => DirectorySlot::Output,
+        };
+        self.history.set_directory(slot, path);
     }
 
     fn browser_navigate_parent(&mut self) {
@@ -728,49 +781,85 @@ impl App {
             browser.current_dir = parent.to_path_buf();
             browser.selected = 0;
             browser.error = None;
-            refresh_browser_entries(browser);
+            refresh_browser_entries(browser, self.history.history());
+            let parent = browser.current_dir.clone();
+            self.remember_browser_directory(&parent);
         }
     }
 
     fn browser_enter_selected(&mut self) {
-        let Some(browser) = self.browser.as_mut() else {
+        let Some(browser) = self.browser.as_ref() else {
             return;
         };
         let Some(entry) = browser.entries.get(browser.selected).cloned() else {
             return;
         };
         match entry.kind {
-            BrowserKind::Parent => {
-                if let Some(parent) = browser.current_dir.parent() {
-                    browser.current_dir = parent.to_path_buf();
-                    browser.selected = 0;
-                    browser.error = None;
-                    refresh_browser_entries(browser);
+            BrowserKind::Recent => {
+                if !is_regular_or_symlink_file(&entry.path) {
+                    if let Some(browser) = self.browser.as_mut() {
+                        browser.error = Some(format!(
+                            "recent image is unavailable: {}",
+                            entry.path.display()
+                        ));
+                    }
+                    return;
                 }
+                self.close_browser();
+                self.image_error = None;
+                self.select_image(entry.path);
+            }
+            BrowserKind::Parent => {
+                self.browser_navigate_parent();
             }
             BrowserKind::UseDirectory => {
+                let Some(browser) = self.browser.as_mut() else {
+                    return;
+                };
                 browser.error = None;
                 let path = browser.current_dir.clone();
                 self.close_browser();
                 self.add_overlay(path);
             }
             BrowserKind::Directory => {
+                let Some(browser) = self.browser.as_mut() else {
+                    return;
+                };
                 browser.current_dir = entry.path;
                 browser.selected = 0;
                 browser.error = None;
-                refresh_browser_entries(browser);
+                refresh_browser_entries(browser, self.history.history());
+                let dir = browser.current_dir.clone();
+                self.remember_browser_directory(&dir);
             }
-            BrowserKind::File => match browser.purpose {
-                BrowserPurpose::Image => {
-                    let path = entry.path;
-                    self.close_browser();
-                    self.image_error = None;
-                    self.select_image(path);
+            BrowserKind::File => {
+                let Some(purpose) = self.browser.as_ref().map(|browser| browser.purpose) else {
+                    return;
+                };
+                match purpose {
+                    BrowserPurpose::Image => {
+                        self.close_browser();
+                        self.image_error = None;
+                        self.select_image(entry.path);
+                    }
+                    BrowserPurpose::Overlay => {
+                        if let Some(browser) = self.browser.as_mut() {
+                            browser.error = Some("select a directory, not a file".into());
+                        }
+                    }
+                    BrowserPurpose::Output => {
+                        if let Some(parent) = entry.path.parent() {
+                            self.remember_browser_directory(parent);
+                        }
+                        self.draft.output = Some(entry.path);
+                        self.notice = Some(format!(
+                            "Output set to {}",
+                            self.draft.output.as_ref().unwrap().display()
+                        ));
+                        self.close_browser();
+                    }
                 }
-                BrowserPurpose::Overlay => {
-                    browser.error = Some("select a directory, not a file".into());
-                }
-            },
+            }
         }
     }
 
@@ -783,7 +872,13 @@ impl App {
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            browser.error = Some("enter a path".into());
+            if browser.purpose == BrowserPurpose::Output {
+                self.draft.output = None;
+                self.notice = Some("Output path cleared".into());
+                self.close_browser();
+            } else {
+                browser.error = Some("enter a path".into());
+            }
             return;
         }
         let candidate = PathBuf::from(trimmed);
@@ -792,14 +887,24 @@ impl App {
         } else {
             browser.current_dir.join(candidate)
         };
+        let purpose = browser.purpose;
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
+            Err(_error) if purpose == BrowserPurpose::Output => {
+                browser.path_input = None;
+                self.draft.output = Some(path.clone());
+                self.notice = Some(format!("Output set to {}", path.display()));
+                if let Some(parent) = path.parent() {
+                    self.remember_browser_directory(parent);
+                }
+                self.close_browser();
+                return;
+            }
             Err(error) => {
                 browser.error = Some(format!("cannot access {}: {error}", path.display()));
                 return;
             }
         };
-        let purpose = browser.purpose;
         match purpose {
             BrowserPurpose::Image => {
                 if metadata.is_dir() {
@@ -807,7 +912,9 @@ impl App {
                     browser.selected = 0;
                     browser.path_input = None;
                     browser.error = None;
-                    refresh_browser_entries(browser);
+                    refresh_browser_entries(browser, self.history.history());
+                    let dir = browser.current_dir.clone();
+                    self.remember_browser_directory(&dir);
                 } else if is_regular_or_symlink_file(&path) {
                     self.close_browser();
                     self.image_error = None;
@@ -820,10 +927,37 @@ impl App {
                 if metadata.file_type().is_symlink() {
                     browser.error = Some("overlay directory may not be a symlink".into());
                 } else if metadata.is_dir() {
+                    let parent = path.parent().map(Path::to_path_buf);
                     self.close_browser();
                     self.add_overlay(path);
+                    if let Some(parent) = parent {
+                        self.remember_browser_directory(&parent);
+                    }
                 } else {
                     browser.error = Some("path is not a directory".into());
+                }
+            }
+            BrowserPurpose::Output => {
+                if metadata.is_dir() {
+                    browser.current_dir = path;
+                    browser.selected = 0;
+                    browser.path_input = None;
+                    browser.error = None;
+                    refresh_browser_entries(browser, self.history.history());
+                    let dir = browser.current_dir.clone();
+                    self.remember_browser_directory(&dir);
+                } else if metadata.is_file() {
+                    if let Some(parent) = path.parent() {
+                        self.remember_browser_directory(parent);
+                    }
+                    self.draft.output = Some(path);
+                    self.notice = Some(format!(
+                        "Output set to {}",
+                        self.draft.output.as_ref().unwrap().display()
+                    ));
+                    self.close_browser();
+                } else {
+                    browser.error = Some("path is not a regular output file".into());
                 }
             }
         }
@@ -1054,16 +1188,7 @@ impl App {
                     self.notice = None;
                 }
             }
-            ControlId::Output => {
-                self.modal = Some(Modal::InputText {
-                    value: self
-                        .draft
-                        .output
-                        .as_ref()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                });
-            }
+            ControlId::Output => self.open_browser(BrowserPurpose::Output),
             ControlId::Save => {
                 if self.action_enabled(ActionId::Save) {
                     self.begin_save();
@@ -1524,35 +1649,6 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::Quit { choice }),
             },
-            Some(Modal::InputText { mut value }) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
-                        self.draft.output = None;
-                        self.notice = Some("Output path cleared (flash-only for overlays)".into());
-                    } else {
-                        self.draft.output = Some(PathBuf::from(trimmed));
-                        self.notice = Some(format!("Output set to {trimmed}"));
-                    }
-                }
-                KeyCode::Backspace => {
-                    value.pop();
-                    self.modal = Some(Modal::InputText { value });
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    value.clear();
-                    self.modal = Some(Modal::InputText { value });
-                }
-                KeyCode::Char(ch)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    value.push(ch);
-                    self.modal = Some(Modal::InputText { value });
-                }
-                _ => self.modal = Some(Modal::InputText { value }),
-            },
             Some(Modal::ConfirmDevice {
                 device,
                 mut input,
@@ -1791,7 +1887,28 @@ impl App {
             KeyCode::Char('r') => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.error = None;
-                    refresh_browser_entries(browser);
+                    refresh_browser_entries(browser, self.history.history());
+                }
+            }
+            KeyCode::Char('~') => {
+                if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+                    let home = PathBuf::from(home);
+                    if home.is_dir() {
+                        if let Some(browser) = self.browser.as_mut() {
+                            browser.current_dir = home;
+                            browser.selected = 0;
+                            browser.path_input = None;
+                            browser.error = None;
+                            refresh_browser_entries(browser, self.history.history());
+                        }
+                        let home = self
+                            .browser
+                            .as_ref()
+                            .map(|browser| browser.current_dir.clone());
+                        if let Some(home) = home {
+                            self.remember_browser_directory(&home);
+                        }
+                    }
                 }
             }
             KeyCode::Char('p') => {
@@ -1895,76 +2012,140 @@ pub(super) fn latest_copy(dir: &Path) -> Option<(PathBuf, String)> {
         .map(|(_, path, digest)| (path, digest))
 }
 
-fn refresh_browser_entries(browser: &mut Browser) {
+fn image_sidecar_hint(path: &Path) -> &'static str {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return "Unknown";
+    };
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+    {
+        return "Unsupported";
+    }
+    if custom_manifest_hint(path).is_some() {
+        return "Customised";
+    }
+    let checksum = path.with_file_name(format!("{name}.sha256"));
+    let manifest = path.with_extension("manifest.json");
+    if checksum.is_file() && manifest.is_file() {
+        "Original"
+    } else {
+        "Missing sidecar"
+    }
+}
+
+fn refresh_browser_entries(browser: &mut Browser, history: &History) {
     let mut rows = Vec::new();
+    if browser.purpose == BrowserPurpose::Image {
+        for path in &history.recent_images {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let metadata = fs::metadata(path).ok();
+            let available = metadata.as_ref().is_some_and(|meta| meta.is_file());
+            let detail = if available {
+                image_sidecar_hint(path)
+            } else {
+                "Missing"
+            };
+            rows.push(BrowserEntry {
+                name,
+                path: path.clone(),
+                kind: BrowserKind::Recent,
+                size: metadata.map_or(0, |meta| meta.len()),
+                detail: detail.into(),
+            });
+        }
+    }
     if let Some(parent) = browser.current_dir.parent() {
         rows.push(BrowserEntry {
             name: "..".into(),
             path: parent.to_path_buf(),
             kind: BrowserKind::Parent,
             size: 0,
+            detail: "Parent directory".into(),
         });
     }
     if browser.purpose == BrowserPurpose::Overlay {
         rows.push(BrowserEntry {
-            name: "[ Use this directory ]".into(),
+            name: "Use this directory".into(),
             path: browser.current_dir.clone(),
             kind: BrowserKind::UseDirectory,
             size: 0,
+            detail: "Select current directory".into(),
         });
     }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(&browser.current_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() {
-                // Symlinks are never followed by the browser.
-                if browser.purpose == BrowserPurpose::Image && is_regular_or_symlink_file(&path) {
-                    files.push(BrowserEntry {
-                        name: format!("{name}@"),
+    match fs::read_dir(&browser.current_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if metadata.file_type().is_symlink() {
+                    // Symlinks are never followed into directories.
+                    if matches!(
+                        browser.purpose,
+                        BrowserPurpose::Image | BrowserPurpose::Output
+                    ) && is_regular_or_symlink_file(&path)
+                        && path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+                    {
+                        let detail = image_sidecar_hint(&path).into();
+                        files.push(BrowserEntry {
+                            name: format!("{name}@"),
+                            path,
+                            kind: BrowserKind::File,
+                            size: metadata.len(),
+                            detail,
+                        });
+                    }
+                    continue;
+                }
+                if metadata.is_dir() {
+                    dirs.push(BrowserEntry {
+                        name: format!("{name}/"),
                         path,
+                        kind: BrowserKind::Directory,
+                        size: 0,
+                        detail: String::new(),
+                    });
+                } else if metadata.is_file()
+                    && matches!(
+                        browser.purpose,
+                        BrowserPurpose::Image | BrowserPurpose::Output
+                    )
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+                {
+                    files.push(BrowserEntry {
+                        name,
+                        path: path.clone(),
                         kind: BrowserKind::File,
                         size: metadata.len(),
+                        detail: image_sidecar_hint(&path).into(),
                     });
                 }
-                continue;
-            }
-            if metadata.is_dir() {
-                dirs.push(BrowserEntry {
-                    name: format!("{name}/"),
-                    path,
-                    kind: BrowserKind::Directory,
-                    size: 0,
-                });
-            } else if metadata.is_file() {
-                files.push(BrowserEntry {
-                    name,
-                    path,
-                    kind: BrowserKind::File,
-                    size: metadata.len(),
-                });
             }
         }
-    } else {
-        browser.error = Some(format!(
-            "cannot read directory {}",
-            browser.current_dir.display()
-        ));
+        Err(_) => {
+            browser.error = Some(format!(
+                "cannot read directory {}",
+                browser.current_dir.display()
+            ));
+        }
     }
     dirs.sort_by_key(|entry| entry.name.to_lowercase());
     files.sort_by_key(|entry| entry.name.to_lowercase());
-    if browser.purpose == BrowserPurpose::Image {
-        for entry in &mut files {
-            if custom_manifest_hint(&entry.path).is_some() {
-                entry.name = format!("[Custom] {}", entry.name);
-            }
-        }
-    }
     rows.extend(dirs);
     rows.extend(files);
     browser.entries = rows;

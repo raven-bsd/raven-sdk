@@ -22,9 +22,7 @@ use raven_flash_core::{Stage, human_bytes};
 use raven_overlay::ChangeKind;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{
-    ActionId, App, BrowserKind, BrowserPurpose, ControlId, Modal, ProgressState, Screen, YesNo,
-};
+use super::app::{ActionId, App, ControlId, Modal, ProgressState, Screen, YesNo};
 use super::chrome;
 use super::theme::{DashboardTheme, gradient};
 
@@ -56,7 +54,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     if body.width < 18 || body.height < 3 {
         return;
     }
-    let is_main = matches!(app.screen, Screen::Main);
+    let is_main = matches!(app.screen, Screen::Main | Screen::Browser);
     let layout = chrome::WindowLayout::new(canvas, body, is_main, is_main);
     if let Some(tabs) = layout.tabs {
         chrome::render_tab_strip(buf, tabs, app);
@@ -90,7 +88,10 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
     match app.screen {
         Screen::Main => render_main(buf, body, action, app),
-        Screen::Browser => render_browser(buf, body, app),
+        Screen::Browser => {
+            render_main(buf, body, action, app);
+            super::browser::render_popup(buf, canvas, app);
+        }
         Screen::Preview => render_preview(buf, body, app),
         Screen::Progress => render_progress(buf, body, app),
     }
@@ -543,123 +544,6 @@ fn render_customise_action(buf: &mut Buffer, area: Rect, app: &App) {
         &status,
         status_style,
     );
-}
-
-fn render_browser(buf: &mut Buffer, body: Rect, app: &App) {
-    let theme = app.theme;
-    let Some(browser) = app.browser.as_ref() else {
-        return;
-    };
-    let purpose = match browser.purpose {
-        BrowserPurpose::Image => "open original or customised image",
-        BrowserPurpose::Overlay => "select overlay directory",
-    };
-    let header = Rect {
-        height: 1.min(body.height),
-        ..body
-    };
-    let content = inset(section_rule(
-        buf,
-        header,
-        app,
-        "Browse",
-        &format!("{purpose}  ·  {}", browser.current_dir.display()),
-    ));
-    let _ = content;
-    let list_area = Rect {
-        y: body.y + header.height,
-        height: body.height.saturating_sub(header.height + 3),
-        ..body
-    };
-    let list = inset(list_area);
-    let visible = usize::from(list.height);
-    let start = if visible == 0 {
-        0
-    } else {
-        browser.selected.saturating_sub(visible.saturating_sub(1))
-    };
-    for (y, (index, entry)) in
-        (list.y..).zip(browser.entries.iter().enumerate().skip(start).take(visible))
-    {
-        let selected = index == browser.selected;
-        let style = if selected {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else if entry.kind == BrowserKind::File {
-            Style::new().fg(theme.fg)
-        } else {
-            Style::new().fg(theme.success[1])
-        };
-        fill_row(buf, list, y, style);
-        let prefix = match entry.kind {
-            BrowserKind::Parent => glyph(app.ascii, "↑ ", "^ "),
-            BrowserKind::UseDirectory => glyph(app.ascii, "● ", "* "),
-            BrowserKind::Directory => glyph(app.ascii, "▸ ", "> "),
-            BrowserKind::File => "  ",
-        };
-        let suffix = if entry.kind == BrowserKind::File {
-            format!("  {}", human_bytes(entry.size))
-        } else {
-            String::new()
-        };
-        put(
-            buf,
-            list.x,
-            y,
-            list.width,
-            &format!("{prefix}{}{suffix}", entry.name),
-            style,
-        );
-    }
-    let footer_y = body.bottom().saturating_sub(2);
-    if let Some(input) = &browser.path_input {
-        let style = Style::new().fg(theme.fg).bg(theme.selected);
-        fill_row(
-            buf,
-            Rect {
-                x: body.x + 1,
-                width: body.width.saturating_sub(2),
-                ..body
-            },
-            footer_y,
-            style,
-        );
-        put(
-            buf,
-            body.x + 1,
-            footer_y,
-            body.width.saturating_sub(2),
-            &format!("Path: {input}{}", glyph(app.ascii, "█", "_")),
-            style,
-        );
-    } else if body.height >= 2 {
-        put(
-            buf,
-            body.x + 1,
-            footer_y,
-            body.width.saturating_sub(2),
-            &format!(
-                "{} entries  ·  {}",
-                browser.entries.len(),
-                if browser.purpose == BrowserPurpose::Image {
-                    "Enter selects an image, directories navigate"
-                } else {
-                    "Enter enters a directory; use [ Use this directory ] to select it"
-                }
-            ),
-            Style::new().fg(theme.muted),
-        );
-    }
-    if let Some(error) = &browser.error {
-        let y = body.bottom().saturating_sub(1);
-        put(
-            buf,
-            body.x + 1,
-            y,
-            body.width.saturating_sub(2),
-            &format!("Error: {error}"),
-            Style::new().fg(theme.error[1]),
-        );
-    }
 }
 
 fn render_preview(buf: &mut Buffer, body: Rect, app: &App) {
@@ -1127,45 +1011,6 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                 },
             );
         }
-        Modal::InputText { value } => {
-            let width = 66.min(canvas.width.saturating_sub(4)).max(24);
-            let height = 9.min(canvas.height.saturating_sub(2)).max(6);
-            let panel = centered_rect(canvas, width, height);
-            let inner = draw_gradient_panel(buf, panel, app);
-            draw_gradient_headline(buf, inner, app, "Output image location", 0);
-            let input_style = Style::new().fg(app.theme.fg).bg(app.theme.selected);
-            let input_area = Rect {
-                x: inner.x + 2,
-                y: inner.y + 2,
-                width: inner.width.saturating_sub(4),
-                height: 1,
-            };
-            fill_row(buf, input_area, input_area.y, input_style);
-            put(
-                buf,
-                input_area.x,
-                input_area.y,
-                input_area.width,
-                &format!("{value}{}", glyph(app.ascii, "█", "_")),
-                input_style,
-            );
-            put(
-                buf,
-                inner.x + 2,
-                inner.y + 3,
-                inner.width.saturating_sub(4),
-                "Enter applies · Esc cancels · empty path = flash-only",
-                Style::new().fg(app.theme.muted).bg(app.theme.overlay),
-            );
-            let buttons_y = inner.bottom().saturating_sub(2);
-            draw_modal_buttons(
-                buf,
-                inner,
-                buttons_y,
-                app,
-                &[("Apply", true), ("Cancel", false)],
-            );
-        }
         Modal::ConfirmDevice {
             device,
             input,
@@ -1505,7 +1350,12 @@ fn draw_modal_buttons(buf: &mut Buffer, inner: Rect, y: u16, app: &App, buttons:
     }
 }
 
-fn render_ascii_gradient_panel(buf: &mut Buffer, area: Rect, fill: Style, stops: &[Color]) {
+pub(super) fn render_ascii_gradient_panel(
+    buf: &mut Buffer,
+    area: Rect,
+    fill: Style,
+    stops: &[Color],
+) {
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
             put(buf, x, y, 1, " ", fill);

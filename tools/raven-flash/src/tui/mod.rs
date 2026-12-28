@@ -5,8 +5,10 @@
 //! ratatui-glamour, raven-theme and the shared visual helpers.
 
 pub mod app;
+pub mod browser;
 pub mod chrome;
 pub mod flash_tab;
+pub mod history;
 pub mod render;
 pub mod theme;
 

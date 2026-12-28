@@ -318,7 +318,7 @@ fn browser_preview_progress_and_modals_render_required_content() {
     // Browser screen.
     app.open_browser(BrowserPurpose::Overlay);
     let text = render_app(&app, 100, 30);
-    assert!(text.contains("Browse"));
+    assert!(text.contains("Select overlay directory"));
     assert!(text.contains("Use this directory"));
     app.on_key(key(KeyCode::Esc));
     assert_eq!(app.screen, Screen::Main);
