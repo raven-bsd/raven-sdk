@@ -23,10 +23,7 @@ use crossterm::{
         BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
-use raven_flash_core::{
-    DeployResult, PipelineProgress, device_inventory_with, prepare_refresh, run_deploy,
-    run_deploy_with,
-};
+use raven_flash_core::{DeployResult, PipelineProgress, run_deploy, run_deploy_with};
 use raven_image::{OpenedImage, open_image};
 use raven_overlay::{Plan, plan_image_with_deletions};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
@@ -153,13 +150,13 @@ fn spawn_worker(
 
 // Crossterm caches the original shell mode. Keep that cache intact across
 // helper handoffs; another process can change the real tty behind its back.
-struct TerminalModes {
-    shell: Termios,
-    dashboard: Termios,
+pub(crate) struct TerminalModes {
+    pub(crate) shell: Termios,
+    pub(crate) dashboard: Termios,
 }
 
 impl TerminalModes {
-    fn handoff<T>(
+    pub(crate) fn handoff<T>(
         &self,
         terminal: &mut ratatui::DefaultTerminal,
         operation: impl FnOnce() -> T,
@@ -176,7 +173,7 @@ impl TerminalModes {
         Ok(result)
     }
 
-    fn reclaim(&self) -> io::Result<()> {
+    pub(crate) fn reclaim(&self) -> io::Result<()> {
         tcsetattr(io::stdin(), OptionalActions::Now, &self.dashboard)?;
         Ok(())
     }
@@ -222,41 +219,9 @@ fn terminal_hangup(error: &io::Error) -> bool {
     )
 }
 
-fn authorize(
-    terminal: &mut ratatui::DefaultTerminal,
-    modes: &TerminalModes,
-    path: &str,
-    key: &str,
-    probe: bool,
-) -> anyhow::Result<String> {
-    let exe = std::env::current_exe()?;
-    // Return the terminal to sudo. Never read credentials into the TUI or
-    // elevate image composition, the browser, or the interactive application.
-    let (operation, flag) = if probe {
-        ("inspect", "--probe-card")
-    } else {
-        ("unmount and inspect", "--unmount-identified-card")
-    };
-    let output = modes.handoff(terminal, || {
-        eprintln!("Raven Flash: authorization required to {operation} {path}.");
-        std::process::Command::new("/usr/bin/sudo")
-            .arg("--")
-            .arg(exe)
-            .args([flag, key])
-            .stdin(std::process::Stdio::inherit())
-            .output()
-    })??;
-    anyhow::ensure!(
-        output.status.success(),
-        "{operation} failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
 // A cached probe can populate the dashboard only. The session independently
 // probes the raw device before confirmation and again before exclusive access.
-fn probe_token(
+pub(crate) fn probe_token(
     previous: &BTreeMap<String, String>,
     prepared: Option<&(String, String)>,
     key: &str,
@@ -281,13 +246,22 @@ fn run_loop(
     app: &mut App,
     modes: &TerminalModes,
 ) -> io::Result<()> {
+    let mut backend = crate::linux_backend::LinuxBackend::default();
+    run_loop_with_backend(terminal, app, modes, &mut backend)
+}
+
+pub(crate) fn run_loop_with_backend(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    modes: &TerminalModes,
+    backend: &mut dyn crate::linux_backend::FrontendBackend,
+) -> io::Result<()> {
     let mut worker: Option<Worker> = None;
     let mut image_worker: Option<ImageWorker> = None;
     let mut plan_worker: Option<PlanWorker> = None;
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
     let mut theme_stamp = theme::source_stamp();
-    let mut probes = BTreeMap::new();
     let result = (|| -> io::Result<()> {
         loop {
             if let Some(request) = app.take_image_request() {
@@ -357,61 +331,17 @@ fn run_loop(
                 dirty = true;
             }
             if let Some((minimum, prepare)) = app.take_discovery_request() {
-                let mut failed = false;
-                let mut prepared = BTreeMap::new();
-                if prepare {
-                    let selected = app
-                        .selected_device
-                        .as_ref()
-                        .map(|device| (device.name.as_str(), device.disk_seq));
-                    app.notice = Some(
-                        match prepare_refresh(minimum, selected, |path, key| {
-                            authorize(terminal, modes, path, key, false)
-                                .and_then(|output| {
-                                    let (key, token) = output.split_once(':').ok_or_else(|| {
-                                        anyhow::anyhow!("invalid preparation response")
-                                    })?;
-                                    prepared.insert(
-                                        path.to_owned(),
-                                        (key.to_owned(), token.to_owned()),
-                                    );
-                                    Ok(())
-                                })
-                                .inspect_err(|_| failed = true)
-                        }) {
-                            Ok(Some(path)) => format!("{path} unmounted. Destinations refreshed."),
-                            Ok(None) => "SD cards refreshed.".into(),
-                            Err(error) => format!("Refresh: {error:#}"),
-                        },
-                    );
-                }
-                let previous = std::mem::take(&mut probes);
-                match device_inventory_with(minimum, |path, key| {
-                    anyhow::ensure!(!failed, "authorization cancelled or failed");
-                    let token = probe_token(&previous, prepared.get(path), key, prepare, || {
-                        authorize(terminal, modes, path, key, true)
-                    })
-                    .inspect_err(|_| failed = prepare)?;
-                    probes.insert(key.to_owned(), token.clone());
-                    Ok(token)
-                }) {
-                    Ok((devices, notes)) => {
-                        probes.retain(|_, token| {
-                            devices.iter().any(|d| {
-                                d.authorized_identity().and_then(|id| id.rsplit(':').next())
-                                    == Some(token.as_str())
-                            })
-                        });
-                        let note = (!notes.is_empty()).then(|| notes.join("\n"));
-                        app.set_devices(devices, note);
-                    }
-                    Err(error) => {
-                        probes.clear();
-                        app.set_devices(
-                            Vec::new(),
-                            Some(format!("Device discovery failed: {error}")),
-                        )
-                    }
+                let selected = app
+                    .selected_device
+                    .as_ref()
+                    .map(|device| (device.name.clone(), device.disk_seq));
+                let outcome = backend.reconcile(terminal, modes, minimum, prepare, selected)?;
+                match outcome {
+                    Ok((devices, note)) => app.set_devices(devices, note),
+                    Err(error) => app.set_devices(
+                        Vec::new(),
+                        Some(format!("Device discovery failed: {error:#}")),
+                    ),
                 }
                 dirty = true;
             }
@@ -423,7 +353,7 @@ fn run_loop(
                         .flatten()
                 })
             {
-                let result = modes.handoff(terminal, || Session::start(&identity))?;
+                let result = backend.start_session(terminal, modes, &identity)?;
                 match result {
                     Ok(Some((authorized, typed))) => {
                         app.confirm_authorized(typed);
@@ -439,7 +369,6 @@ fn run_loop(
                     }
                     Ok(None) => app.confirm_authorized(String::new()),
                     Err(error) => {
-                        probes.clear();
                         app.card_session_failed(format!("{error:#}"));
                     }
                 }
@@ -461,9 +390,6 @@ fn run_loop(
                             dirty = true;
                         }
                         Ok(WorkerMessage::Done(result)) => {
-                            if app.progress.as_ref().is_some_and(|p| p.request.flash) {
-                                probes.clear();
-                            }
                             if let Some(finished) = worker.take() {
                                 finish_worker(finished, modes)?;
                             }
@@ -475,7 +401,6 @@ fn run_loop(
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             if let Some(finished) = worker.take() {
                                 finish_worker(finished, modes)?;
-                                probes.clear();
                                 app.finish_deploy(Err(
                                     "worker terminated without reporting a result".into(),
                                 ));

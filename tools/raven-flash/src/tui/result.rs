@@ -151,6 +151,53 @@ pub(super) fn render(buf: &mut Buffer, area: Rect, action: Option<Rect>, app: &A
     }
     y = y.saturating_add(1);
 
+    if y < area.bottom()
+        && (result.total_seconds > 0.0
+            || result.writing_seconds > 0.0
+            || result.verification_seconds > 0.0)
+    {
+        let stats_rule = Rect {
+            y,
+            height: 1,
+            ..area
+        };
+        section_rule(buf, stats_rule, app, "Statistics", "");
+        y += 1;
+        let rate = |seconds: f64| {
+            if seconds > 0.0 && result.verified_bytes > 0 {
+                format!(
+                    "{:.1} MiB/s",
+                    (result.verified_bytes as f64 / seconds) / 1_048_576.0
+                )
+            } else {
+                String::new()
+            }
+        };
+        let writing_rate = rate(result.writing_seconds);
+        let verification_rate = rate(result.verification_seconds);
+        let lines = [
+            format!(
+                "Writing        {}  {}",
+                format_duration(result.writing_seconds),
+                writing_rate
+            ),
+            format!(
+                "Verification   {}  {}",
+                format_duration(result.verification_seconds),
+                verification_rate
+            ),
+            format!("Total time     {}", format_duration(result.total_seconds)),
+        ];
+        for line in lines {
+            if y >= area.bottom() {
+                break;
+            }
+            put(buf, body.x, y, body.width, &line, Style::new().fg(theme.fg));
+            y += 1;
+        }
+        y = y.saturating_add(1);
+    }
+
     if result.success && result.flashed && y < area.bottom() {
         let integrity_rule = Rect {
             y,

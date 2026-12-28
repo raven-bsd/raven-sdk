@@ -256,6 +256,35 @@ pub enum YesNo {
     No,
 }
 
+/// Read-only media inspector tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaTab {
+    /// Hardware and existing installation overview.
+    Overview,
+    /// Partition geometry and mount state.
+    Partitions,
+    /// Bounded filesystem contents preview.
+    Files,
+}
+
+impl MediaTab {
+    fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Partitions,
+            Self::Partitions => Self::Files,
+            Self::Files => Self::Overview,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Overview => Self::Files,
+            Self::Partitions => Self::Overview,
+            Self::Files => Self::Partitions,
+        }
+    }
+}
+
 /// Modal overlay state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
@@ -277,6 +306,13 @@ pub enum Modal {
     /// Read-only selected image information.
     ImageInfo {
         /// Scroll offset in wrapped lines.
+        scroll: usize,
+    },
+    /// Read-only selected media information.
+    MediaInfo {
+        /// Active inspector tab.
+        tab: MediaTab,
+        /// Scroll offset.
         scroll: usize,
     },
     /// Exact device-path confirmation bound to the selected snapshot.
@@ -362,6 +398,14 @@ pub struct ResultState {
     pub elapsed_seconds: f64,
     /// Last measured throughput.
     pub bytes_per_second: f64,
+    /// Measured writing duration in seconds.
+    pub writing_seconds: f64,
+    /// Measured verification/read-back duration in seconds.
+    pub verification_seconds: f64,
+    /// Measured total duration in seconds.
+    pub total_seconds: f64,
+    /// Actual verified bytes.
+    pub verified_bytes: u64,
     /// Applied overlay mutation count.
     pub overlay_operations: usize,
 }
@@ -670,11 +714,6 @@ impl App {
     /// Take a pending inventory request and its explicit preparation flag.
     pub fn take_discovery_request(&mut self) -> Option<(u64, bool)> {
         self.pending_discovery.take()
-    }
-
-    /// Request device rediscovery.
-    pub fn request_refresh(&mut self) {
-        self.pending_discovery = Some((self.image_info().map_or(0, |info| info.size), true));
     }
 
     /// Keep a user's selection only if the entire snapshot still matches uniquely.
@@ -1775,6 +1814,10 @@ impl App {
                                 sha256: result.image_sha256.clone(),
                                 elapsed_seconds,
                                 bytes_per_second,
+                                writing_seconds: result.writing_seconds,
+                                verification_seconds: result.verification_seconds,
+                                total_seconds: result.total_seconds.max(elapsed_seconds),
+                                verified_bytes: result.verified_bytes,
                                 overlay_operations: result.overlay_operations,
                             });
                             if let Some(progress) = self.progress.as_mut() {
@@ -1805,6 +1848,10 @@ impl App {
                                 sha256: result.image_sha256.clone(),
                                 elapsed_seconds,
                                 bytes_per_second,
+                                writing_seconds: result.writing_seconds,
+                                verification_seconds: result.verification_seconds,
+                                total_seconds: result.total_seconds.max(elapsed_seconds),
+                                verified_bytes: result.verified_bytes,
                                 overlay_operations: result.overlay_operations,
                             });
                             if let Some(progress) = self.progress.as_mut() {
@@ -1874,6 +1921,10 @@ impl App {
                     sha256: result.image_sha256.clone(),
                     elapsed_seconds,
                     bytes_per_second,
+                    writing_seconds: result.writing_seconds,
+                    verification_seconds: result.verification_seconds,
+                    total_seconds: result.total_seconds.max(elapsed_seconds),
+                    verified_bytes: result.verified_bytes,
                     overlay_operations: result.overlay_operations,
                 });
             }
@@ -1924,6 +1975,10 @@ impl App {
                     sha256: String::new(),
                     elapsed_seconds,
                     bytes_per_second,
+                    writing_seconds: 0.0,
+                    verification_seconds: 0.0,
+                    total_seconds: elapsed_seconds,
+                    verified_bytes: 0,
                     overlay_operations: 0,
                 });
             }
@@ -2085,6 +2140,82 @@ impl App {
             lines.push(format!("Image error           {error}"));
         }
         lines
+    }
+
+    /// Read-only media inspector lines for the highlighted destination.
+    pub fn media_info_lines(&self, tab: MediaTab) -> Vec<String> {
+        let Some(device) = self.devices.get(self.device_highlight) else {
+            return vec!["No eligible destination highlighted.".into()];
+        };
+        match tab {
+            MediaTab::Overview => {
+                let media_type = if device.name.starts_with("mmcblk") {
+                    "SD card"
+                } else {
+                    "Removable flash media"
+                };
+                let mounts = if device.mounted.is_empty() {
+                    "Not mounted".to_owned()
+                } else {
+                    device.mounted.join(", ")
+                };
+                vec![
+                    "Hardware".into(),
+                    format!("Manufacturer       {}", device.vendor),
+                    format!("Model              {}", device.model),
+                    format!("Media              {media_type}"),
+                    format!("Connection         {}", device.transport),
+                    format!("Serial             {}", device.serial),
+                    format!(
+                        "Capacity           {} · {} bytes",
+                        raven_image::human_bytes(device.capacity),
+                        device.capacity
+                    ),
+                    "Sector size        512 bytes".into(),
+                    format!("Mount              {mounts}"),
+                    String::new(),
+                    "Existing installation".into(),
+                    "Operating system   Unknown (read-only preview not requested)".into(),
+                    "Architecture       Unknown".into(),
+                    "Partition table    Unknown".into(),
+                    format!("Partitions         {}", device.partitions.len()),
+                ]
+            }
+            MediaTab::Partitions => {
+                if device.partitions.is_empty() {
+                    vec![
+                        format!("Destination        {}", device.path),
+                        "No partition details available for this snapshot.".into(),
+                    ]
+                } else {
+                    let mut lines = vec![
+                        "Partition geometry".into(),
+                        format!("Destination        {}", device.path),
+                        String::new(),
+                    ];
+                    for partition in &device.partitions {
+                        lines.push(format!(
+                            "{}  start LBA {}  sectors {}  signature {}",
+                            partition.path,
+                            partition.start_lba,
+                            partition.sectors,
+                            if partition.signature.is_empty() {
+                                "Unknown"
+                            } else {
+                                partition.signature.as_str()
+                            }
+                        ));
+                    }
+                    lines
+                }
+            }
+            MediaTab::Files => vec![
+                format!("Destination        {}", device.path),
+                "Filesystem contents are read-only and loaded only on explicit navigation.".into(),
+                "No automatic mount, write or authorization was performed.".into(),
+                "Unsupported or unavailable filesystems show geometry only.".into(),
+            ],
+        }
     }
 
     /// Build diagnostics lines for the `v` modal.
@@ -2265,6 +2396,39 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::Quit { choice }),
             },
+            Some(Modal::MediaInfo {
+                mut tab,
+                mut scroll,
+            }) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i') => {}
+                KeyCode::Left | KeyCode::BackTab => {
+                    tab = tab.previous();
+                    scroll = 0;
+                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    tab = tab.next();
+                    scroll = 0;
+                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1).min(64);
+                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(10).min(64);
+                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                }
+                _ => self.modal = Some(Modal::MediaInfo { tab, scroll }),
+            },
             Some(Modal::ConfirmDevice {
                 device,
                 mut input,
@@ -2352,11 +2516,14 @@ impl App {
                 self.modal = Some(Modal::Diagnostics { scroll: 0 });
             }
             KeyCode::Char('i') => {
-                self.modal = Some(Modal::ImageInfo { scroll: 0 });
-            }
-            KeyCode::Char('r') => {
-                self.request_refresh();
-                self.notice = Some("Refreshing eligible devices...".into());
+                if self.tab == Tab::Flash && self.focus() == ControlId::DeviceList {
+                    self.modal = Some(Modal::MediaInfo {
+                        tab: MediaTab::Overview,
+                        scroll: 0,
+                    });
+                } else {
+                    self.modal = Some(Modal::ImageInfo { scroll: 0 });
+                }
             }
             KeyCode::Tab => {
                 self.cycle_focus(true);

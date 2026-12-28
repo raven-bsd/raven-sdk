@@ -523,6 +523,51 @@ fn contextual_help_sanitizes_controls_and_bounds_scrolling() {
 }
 
 #[test]
+fn media_inspector_tabs_are_read_only_and_restore_focus() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    let mut card = Device::synthetic("sdc", "Genesys Logic", "SD Reader", 16 << 30, &[]);
+    card.serial = "000000001234".into();
+    card.partitions.push(raven_flash_core::DevicePartition {
+        path: "/dev/sdc1".into(),
+        start_lba: 8192,
+        sectors: 4096,
+        signature: "vfat".into(),
+    });
+    app.set_devices(vec![card], None);
+    app.set_focus(ControlId::DeviceList);
+    app.on_key(key(KeyCode::Char('i')));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::MediaInfo {
+            tab: crate::tui::app::MediaTab::Overview,
+            ..
+        })
+    ));
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("Media information"));
+    assert!(text.contains("Overview"));
+    assert!(text.contains("Partitions"));
+    assert!(text.contains("Files"));
+    assert!(text.contains("Genesys Logic"));
+    assert!(text.contains("000000001234"));
+    assert!(text.contains("Capacity"));
+    app.on_key(key(KeyCode::Right));
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("/dev/sdc1"));
+    assert!(text.contains("signature vfat"));
+    app.on_key(key(KeyCode::Right));
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("read-only"));
+    assert!(text.contains("No automatic mount"));
+    app.on_key(key(KeyCode::Left));
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
+    assert_eq!(app.focus(), ControlId::DeviceList);
+    assert_eq!(app.device_highlight, 0);
+}
+
+#[test]
 fn quit_modal_matches_rtop_yes_no_buttons() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.on_key(key(KeyCode::Char('q')));
@@ -634,6 +679,11 @@ fn browser_preview_progress_and_modals_render_required_content() {
         image_sha256: "b".repeat(64),
         image_size: 1024,
         overlay_operations: 2,
+        verified_bytes: 0,
+        writing_seconds: 0.0,
+        flushing_seconds: 0.0,
+        verification_seconds: 0.0,
+        total_seconds: 0.0,
     }));
     let text = render_app(&app, 110, 36);
     assert!(text.contains("Image successfully written and verified"));

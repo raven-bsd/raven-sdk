@@ -15,12 +15,12 @@ use ratatui::{
 use ratatui_glamour::{
     border::Border,
     color::{blend_1d, indexed_to_rgb, sample_gradient},
-    surface::{centered_rect, render_gradient_rounded_panel},
+    surface::{centered_rect, render_classic_tabs_row, render_gradient_rounded_panel},
 };
 use raven_overlay::ChangeKind;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Modal, Screen, YesNo};
+use super::app::{App, MediaTab, Modal, Screen, YesNo};
 use super::chrome;
 use super::theme::{DashboardTheme, gradient};
 
@@ -456,6 +456,9 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                 },
             );
         }
+        Modal::MediaInfo { tab, scroll } => {
+            render_media_info_modal(buf, canvas, app, *tab, *scroll);
+        }
         Modal::ConfirmDevice {
             device,
             input,
@@ -599,6 +602,78 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
             );
         }
     }
+}
+
+fn render_media_info_modal(
+    buf: &mut Buffer,
+    canvas: Rect,
+    app: &App,
+    tab: MediaTab,
+    scroll: usize,
+) {
+    let width = canvas.width.saturating_sub(4).clamp(24, 92);
+    let height = canvas.height.saturating_sub(2).clamp(8, 34);
+    let panel = centered_rect(canvas, width, height);
+    let inner = draw_gradient_panel(buf, panel, app);
+    if inner.width < 12 || inner.height < 8 {
+        return;
+    }
+    draw_gradient_headline(buf, inner, app, "Media information", 0);
+    let tabs_area = Rect {
+        x: inner.x + 1,
+        y: inner.y + 1,
+        width: inner.width.saturating_sub(2),
+        height: 3.min(inner.height.saturating_sub(2)),
+    };
+    let theme = app.theme;
+    let active = match tab {
+        MediaTab::Overview => 0,
+        MediaTab::Partitions => 1,
+        MediaTab::Files => 2,
+    };
+    render_classic_tabs_row(
+        buf,
+        tabs_area,
+        &["Overview", "Partitions", "Files"],
+        active,
+        Style::new().fg(theme.processing[2]).bg(theme.overlay),
+        Style::new()
+            .fg(theme.fg)
+            .bg(theme.selected)
+            .add_modifier(Modifier::BOLD),
+        Style::new().fg(theme.muted).bg(theme.overlay),
+    );
+    let content_y = tabs_area.bottom().saturating_add(1);
+    let content = Rect {
+        x: inner.x + 2,
+        y: content_y,
+        width: inner.width.saturating_sub(4),
+        height: inner.bottom().saturating_sub(content_y).saturating_sub(3),
+    };
+    if content.height > 0 && content.width > 0 {
+        let lines = wrap_result(&app.media_info_lines(tab), usize::from(content.width));
+        let visible = usize::from(content.height);
+        let start = scroll.min(lines.len().saturating_sub(visible));
+        for (y, line) in (content.y..).zip(lines.iter().skip(start).take(visible)) {
+            put(
+                buf,
+                content.x,
+                y,
+                content.width,
+                line,
+                Style::new().fg(theme.modal_fg).bg(theme.overlay),
+            );
+        }
+    }
+    let footer = "←→ Tabs   ↑↓ Navigate   Esc Close";
+    put(
+        buf,
+        inner.x + 2,
+        inner.bottom().saturating_sub(2),
+        inner.width.saturating_sub(4),
+        footer,
+        Style::new().fg(theme.muted).bg(theme.overlay),
+    );
 }
 
 fn mounts_label(device: &raven_flash_core::Device) -> String {

@@ -33,20 +33,60 @@ fn base_app() -> App {
 }
 
 #[test]
-fn only_explicit_card_refresh_requests_preparation() {
+fn passive_discovery_is_automatic_without_manual_refresh() {
     let mut app = base_app();
     assert_eq!(app.take_discovery_request(), Some((0, false)));
     let fixture = workspace(183, false);
     app.select_image(fixture.fixture.image.clone());
-    let size = app.image_info().unwrap().size;
     assert!(
         app.take_discovery_request().is_none(),
         "opening an image must not request device access"
     );
     press(&mut app, KeyCode::Char('r'));
-    assert_eq!(app.take_discovery_request(), Some((size, true)));
-    assert!(app.take_discovery_request().is_none());
+    assert!(
+        app.take_discovery_request().is_none(),
+        "manual dashboard refresh shortcut was removed"
+    );
     assert!(app.take_worker_request().is_none());
+}
+
+#[test]
+fn automatic_inventory_updates_preserve_only_matching_explicit_selection() {
+    let mut app = base_app();
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    let other = Device::synthetic("sdd", "SanDisk", "Ultra", 32 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
+    assert!(app.selected_device.is_none());
+    assert_eq!(app.focus(), ControlId::BrowseImage);
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_device, Some(card.clone()));
+    assert_eq!(app.focus(), ControlId::DeviceList);
+
+    // Reordering keeps identity, and background updates never move focus/tab.
+    app.select_tab(Tab::Customise);
+    app.set_devices(vec![other.clone(), card.clone()], None);
+    assert_eq!(app.selected_device, Some(card.clone()));
+    assert_eq!(app.device_highlight, 1);
+    assert_eq!(app.tab, Tab::Customise);
+    assert_eq!(app.focus(), ControlId::BrowseImage);
+
+    app.set_devices(vec![other.clone()], None);
+    assert!(app.selected_device.is_none());
+    app.set_devices(vec![card.clone()], None);
+    assert!(
+        app.selected_device.is_none(),
+        "removal does not re-arm consent"
+    );
+    let mut replacement = card.clone();
+    replacement.disk_seq += 1;
+    app.set_devices(vec![replacement], None);
+    assert!(app.selected_device.is_none());
+    app.set_devices(vec![card.clone(), card], None);
+    assert!(
+        app.selected_device.is_none(),
+        "duplicate identity is ambiguous"
+    );
 }
 
 struct Workspace {
@@ -599,6 +639,11 @@ fn terminal_survives_helper_exit() {
         image_sha256: "a".repeat(64),
         image_size: 512,
         overlay_operations: 0,
+        verified_bytes: 0,
+        writing_seconds: 0.0,
+        flushing_seconds: 0.0,
+        verification_seconds: 0.0,
+        total_seconds: 0.0,
     }));
     run_loop(&mut terminal, &mut app, &modes).unwrap();
     ratatui::restore();
@@ -1165,6 +1210,11 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
         image_sha256: "a".repeat(64),
         image_size: 1024,
         overlay_operations: 0,
+        verified_bytes: 0,
+        writing_seconds: 0.0,
+        flushing_seconds: 0.0,
+        verification_seconds: 0.0,
+        total_seconds: 0.0,
     };
     app.begin_deploy(DeployRequest {
         image: workspace.fixture.image.clone(),
@@ -1220,6 +1270,11 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
         image_sha256: "a".repeat(64),
         image_size: 1024,
         overlay_operations: 0,
+        verified_bytes: 0,
+        writing_seconds: 0.0,
+        flushing_seconds: 0.0,
+        verification_seconds: 0.0,
+        total_seconds: 0.0,
     }));
     assert_eq!(app.result_choice, ResultChoice::Done);
     press(&mut app, KeyCode::Enter);
@@ -1241,6 +1296,11 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
         image_sha256: "a".repeat(64),
         image_size: 1024,
         overlay_operations: 0,
+        verified_bytes: 0,
+        writing_seconds: 0.0,
+        flushing_seconds: 0.0,
+        verification_seconds: 0.0,
+        total_seconds: 0.0,
     }));
     press(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit);
@@ -1283,6 +1343,44 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     let state = cancelled.result.as_ref().unwrap();
     assert!(!state.safe_removal);
     assert!(state.lines.join("\n").contains("was not modified"));
+}
+
+#[test]
+fn result_records_measured_stage_durations_and_verified_bytes() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    let _ = app.take_discovery_request();
+    app.select_image(workspace.fixture.image.clone());
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    app.begin_deploy(DeployRequest {
+        image: workspace.fixture.image.clone(),
+        overlays: Vec::new(),
+        deletions: Vec::new(),
+        output: None,
+        flash: true,
+        device: Some(card),
+    });
+    let _ = app.take_worker_request();
+    app.finish_deploy(Ok(DeployResult {
+        image_path: workspace.fixture.image.clone(),
+        composed: None,
+        flashed: true,
+        image_sha256: "c".repeat(64),
+        image_size: 2_097_152,
+        overlay_operations: 0,
+        verified_bytes: 2_097_152,
+        writing_seconds: 2.0,
+        flushing_seconds: 0.25,
+        verification_seconds: 4.0,
+        total_seconds: 6.25,
+    }));
+    let result = app.result.as_ref().unwrap();
+    assert_eq!(result.verified_bytes, 2_097_152);
+    assert!((result.writing_seconds - 2.0).abs() < f64::EPSILON);
+    assert!((result.verification_seconds - 4.0).abs() < f64::EPSILON);
+    assert!((result.total_seconds - 6.25).abs() < f64::EPSILON);
+    assert!((result.writing_seconds / 2.0) > 0.0);
+    assert!(result.bytes_per_second.is_finite());
 }
 
 #[test]

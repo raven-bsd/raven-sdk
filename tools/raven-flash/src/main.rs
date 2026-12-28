@@ -8,6 +8,7 @@
 
 mod cli;
 mod device_session;
+mod linux_backend;
 mod tui;
 
 fn main() {

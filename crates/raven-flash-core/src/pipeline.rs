@@ -129,6 +129,16 @@ pub struct DeployResult {
     pub image_size: u64,
     /// Number of planned overlay mutations (zero for base flashing).
     pub overlay_operations: usize,
+    /// Exact number of bytes verified.
+    pub verified_bytes: u64,
+    /// Measured writing duration in seconds.
+    pub writing_seconds: f64,
+    /// Measured flushing duration in seconds.
+    pub flushing_seconds: f64,
+    /// Measured verification/read-back duration in seconds.
+    pub verification_seconds: f64,
+    /// Measured total duration in seconds.
+    pub total_seconds: f64,
 }
 
 fn cancelled(cancel: &AtomicBool) -> bool {
@@ -259,7 +269,30 @@ pub fn run_deploy_with(
     if !has_edits && !request.flash {
         bail!("nothing to do: select an overlay, deletion or destination card");
     }
-    progress(PipelineProgress {
+    let started = std::time::Instant::now();
+    let mut current_stage = Stage::PreparingImage;
+    let mut stage_started = started;
+    let mut writing_seconds = 0.0f64;
+    let mut flushing_seconds = 0.0f64;
+    let mut verification_seconds = 0.0f64;
+    macro_rules! emit {
+        ($sample:expr) => {{
+            let sample: PipelineProgress = $sample;
+            if sample.stage != current_stage {
+                let elapsed = stage_started.elapsed().as_secs_f64();
+                match current_stage {
+                    Stage::Writing => writing_seconds += elapsed,
+                    Stage::Flushing => flushing_seconds += elapsed,
+                    Stage::VerifyingImage | Stage::ReadingBack => verification_seconds += elapsed,
+                    _ => {}
+                }
+                current_stage = sample.stage;
+                stage_started = std::time::Instant::now();
+            }
+            progress(sample);
+        }};
+    }
+    emit!(PipelineProgress {
         stage: Stage::PreparingImage,
         done: 0,
         total: 0,
@@ -281,7 +314,7 @@ pub fn run_deploy_with(
         image_sha256 = base.info.sha256.clone();
         image_size = base.info.size;
     } else {
-        progress(PipelineProgress {
+        emit!(PipelineProgress {
             stage: Stage::ApplyingOverlay,
             done: 0,
             total: 0,
@@ -331,7 +364,7 @@ pub fn run_deploy_with(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("image");
-        progress(PipelineProgress {
+        emit!(PipelineProgress {
             stage: Stage::ApplyingOverlay,
             done: 0,
             total: base.info.size,
@@ -346,7 +379,7 @@ pub fn run_deploy_with(
             Some(&provenance),
             &output,
             &mut |sample| {
-                progress(map_compose_progress(
+                emit!(map_compose_progress(
                     sample.stage,
                     sample.done,
                     sample.total,
@@ -362,7 +395,7 @@ pub fn run_deploy_with(
             }
         })?;
         check_cancel(cancel)?;
-        progress(PipelineProgress {
+        emit!(PipelineProgress {
             stage: Stage::VerifyingImage,
             done: 0,
             total: 1,
@@ -376,7 +409,7 @@ pub fn run_deploy_with(
         image_size = verified.info.size;
         image_path = result.output.clone();
         composed = Some(result);
-        progress(PipelineProgress {
+        emit!(PipelineProgress {
             stage: Stage::VerifyingImage,
             done: 1,
             total: 1,
@@ -389,7 +422,7 @@ pub fn run_deploy_with(
     if request.flash {
         let device = request.device.as_ref().context("no destination device")?;
         check_cancel(cancel)?;
-        progress(PipelineProgress {
+        emit!(PipelineProgress {
             stage: Stage::VerifyingImage,
             done: 0,
             total: 1,
@@ -404,7 +437,7 @@ pub fn run_deploy_with(
             flash_image_data.bytes.len() as u64 == image_size,
             "verified snapshot size mismatch"
         );
-        progress(PipelineProgress {
+        emit!(PipelineProgress {
             stage: Stage::VerifyingImage,
             done: 1,
             total: 1,
@@ -414,11 +447,11 @@ pub fn run_deploy_with(
         });
         check_cancel(cancel)?;
         transfer(device, &flash_image_data, &mut |event| {
-            progress(transfer_progress(event))
+            emit!(transfer_progress(event))
         })?;
     }
 
-    progress(PipelineProgress {
+    emit!(PipelineProgress {
         stage: Stage::Complete,
         done: image_size,
         total: image_size,
@@ -442,6 +475,8 @@ pub fn run_deploy_with(
     // Dropping the temporary directory removes flash-only compositions after
     // their verified bytes have been written and read back.
     drop(temporary_dir);
+    let _ = (current_stage, stage_started);
+    let total_seconds = started.elapsed().as_secs_f64();
     Ok(DeployResult {
         image_path,
         composed,
@@ -449,5 +484,10 @@ pub fn run_deploy_with(
         image_sha256,
         image_size,
         overlay_operations,
+        verified_bytes: image_size,
+        writing_seconds,
+        flushing_seconds,
+        verification_seconds,
+        total_seconds,
     })
 }
