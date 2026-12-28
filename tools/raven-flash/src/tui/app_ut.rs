@@ -358,11 +358,15 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.selected_device, Some(devices[0].clone()));
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::Flash);
+    app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Down);
     assert_eq!(app.device_highlight, 1);
     assert_eq!(app.selected_device, Some(devices[0].clone()));
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.selected_device, Some(devices[1].clone()));
+    assert_eq!(app.focus(), ControlId::Flash);
 
     // A refresh clears the prior selection (identity/topology may have changed).
     let refreshed = vec![
@@ -431,7 +435,7 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     let mut restarted = base_app();
     restarted.saved_copy = latest_copy(saved.parent().unwrap());
     assert_eq!(restarted.actions()[0].id, ActionId::OpenSaved);
-    activate_action(&mut restarted, ActionId::OpenSaved);
+    press(&mut restarted, KeyCode::Char('s'));
     assert!(restarted.direct_custom());
     assert_eq!(restarted.image_info().unwrap().path, saved);
     assert!(restarted.selected_device.is_none());

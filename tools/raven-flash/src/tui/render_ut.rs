@@ -140,9 +140,9 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     let mut startup = App::new(false, app.theme);
     startup.saved_copy = super::super::app::latest_copy(&root);
     let dashboard = render_app(&startup, 119, 48);
-    assert!(dashboard.contains("Open saved image: ravenbsd-rpi4-0.1-release-custom.img"));
+    assert!(dashboard.contains("ravenbsd-rpi4-0.1-release-custom.img"));
     assert!(dashboard.contains("/examples"));
-    assert!(dashboard.contains("s: verify and open as-is"));
+    assert!(dashboard.contains("s: verify and open latest saved copy"));
     let text = render_app(&app, 80, 24);
     assert!(text.contains("Use saved image"));
     assert!(text.contains("No card was written"));
@@ -154,12 +154,11 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     );
     app.on_key(key(KeyCode::Enter));
     let text = render_app(&app, 100, 34);
-    assert!(text.contains("Custom image"));
+    assert!(text.contains("Customised"));
     assert!(text.contains("Flash as-is"));
-    assert!(text.contains("Flash saved image"));
+    assert!(text.contains("Flash"));
     assert!(!text.contains("-custom-custom.img"));
     let compact = render_app(&app, 38, 20);
-    assert!(compact.contains("Custom: flash as-is"));
     assert!(compact.contains("-custom.img"));
     assert_eq!(app.image_info().unwrap().path, saved);
     assert!(app.take_worker_request().is_none());
@@ -175,14 +174,17 @@ fn main_screen_uses_rtop_shell_title_rules_and_palette() {
         ],
         None,
     );
+    app.device_highlight = 1;
     let text = render_app(&app, 120, 40);
     assert!(text.contains("Raven Flash"));
     assert!(text.contains("Image"));
-    assert!(text.contains("Overlays"));
-    assert!(text.contains("Destinations"));
-    assert!(text.contains("Changes"));
-    assert!(text.contains("Actions"));
-    assert!(text.contains("structural valid"));
+    assert!(text.contains("Destination"));
+    assert!(text.contains("Media information"));
+    assert!(!text.contains("Actions"));
+    assert!(!text.contains("Changes"));
+    assert!(!text.contains("Overlays"));
+    assert!(!text.contains("Refresh"));
+    assert!(text.contains("Verified"));
     assert!(text.contains("Generic Mass Storage Class"));
     assert!(text.contains("15.96 GB"));
     assert!(text.contains("/media/user/CARD"));
@@ -197,6 +199,71 @@ fn main_screen_uses_rtop_shell_title_rules_and_palette() {
     assert_eq!(theme.surface, Color::Indexed(235));
     assert_eq!(theme.processing[2], Color::Indexed(92));
     assert_eq!(theme.quit_frame, [205, 99, 51, 99, 205].map(Color::Indexed));
+}
+
+#[test]
+fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
+    let no_source = App::new(false, DashboardTheme::default());
+    let empty = render_app(&no_source, 80, 24);
+    assert!(empty.contains("Insert an SD card or USB flash drive."));
+    assert!(empty.contains("open a verified image first"));
+
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    assert!(app.selected_device.is_none());
+
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    let other = Device::synthetic("sdd", "SanDisk", "Ultra", 32 << 30, &[]);
+    app.set_devices(vec![card.clone(), other.clone()], None);
+    assert!(app.selected_device.is_none());
+    for (width, height) in [(80, 24), (120, 40)] {
+        let text = render_app(&app, width, height);
+        assert!(text.contains("Destination"));
+        assert!(text.contains("/dev/sdc"));
+        assert!(text.contains("/dev/sdd"));
+        assert_eq!(text.matches("Manufacturer / model").count(), 1);
+        assert!(!text.contains("Actions"));
+        assert!(!text.contains("Customisation"));
+        assert!(!text.contains("Refresh"));
+        assert!(!text.contains("Overlays"));
+        assert!(!text.contains("Changes"));
+        assert!(text.contains("Tab focus"));
+        assert!(text.contains("←→ tabs"));
+    }
+
+    app.set_focus(ControlId::DeviceList);
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.device_highlight, 1);
+    assert!(app.selected_device.is_none(), "highlight never selects");
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.selected_device, Some(other.clone()));
+    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
+    assert_eq!(app.focus(), ControlId::Flash);
+    assert!(app.take_worker_request().is_none());
+    let text = render_app(&app, 80, 24);
+    assert!(text.contains("Writing will erase the installation on /dev/sdd."));
+    assert!(text.contains("[ Flash to /dev/sdd ]"));
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.take_worker_request().is_none());
+    app.on_key(key(KeyCode::Esc));
+
+    let tiny = Device::synthetic("sde", "Generic", "Reader", 1024, &[]);
+    app.set_devices(vec![tiny.clone()], None);
+    assert!(app.selected_device.is_none());
+    app.set_focus(ControlId::DeviceList);
+    app.on_key(key(KeyCode::Enter));
+    let text = render_app(&app, 80, 24);
+    assert!(text.contains("too small"));
+    assert!(
+        !app.actions()
+            .iter()
+            .find(|action| action.id == crate::tui::app::ActionId::Flash)
+            .unwrap()
+            .enabled
+    );
+
+    app.set_devices(vec![card.clone(), card], None);
+    assert!(app.selected_device.is_none());
 }
 
 #[test]

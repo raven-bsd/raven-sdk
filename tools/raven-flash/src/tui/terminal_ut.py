@@ -31,6 +31,18 @@ def exercise(dismiss):
                 raise AssertionError((text, re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", transcript).decode(errors="replace")[-5000:]))
             transcript.extend(os.read(master, 16384))
 
+    def drain(settle=0.1, limit=2.0):
+        deadline = time.monotonic() + limit
+        quiet_since = None
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                transcript.extend(os.read(master, 16384))
+                quiet_since = None
+            else:
+                quiet_since = quiet_since or time.monotonic()
+                if time.monotonic() - quiet_since >= settle:
+                    break
+
     try:
         wait_for(b"Type the exact device path")
         assert not termios.tcgetattr(slave)[3] & termios.ICANON
@@ -42,8 +54,11 @@ def exercise(dismiss):
             assert transcript.count(b"Type the exact device path") == 1
             assert not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)
             os.write(master, dismiss)
-            wait_for(b"Destinations")
-            os.write(master, b"qy")
+            wait_for(b"Destination")
+            drain()
+            os.write(master, b"q")
+            drain(settle=0.05)
+            os.write(master, b"y")
         status = child.wait(timeout=5)
         while select.select([master], [], [], 0)[0]:
             transcript.extend(os.read(master, 16384))

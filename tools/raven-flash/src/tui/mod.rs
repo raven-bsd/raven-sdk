@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod chrome;
+pub mod flash_tab;
 pub mod render;
 pub mod theme;
 

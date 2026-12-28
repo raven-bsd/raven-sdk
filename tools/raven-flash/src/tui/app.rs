@@ -58,14 +58,10 @@ impl Tab {
 /// Focusable control, identified by meaning rather than list offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlId {
-    /// Reopen the newest verified local customised copy.
-    OpenSaved,
     /// Image browser entry point.
     BrowseImage,
     /// Highlighted eligible destination list.
     DeviceList,
-    /// Legacy explicit refresh and unmount control.
-    RefreshDevices,
     /// Flash the explicitly selected destination.
     Flash,
     /// Ordered overlay directory list.
@@ -184,9 +180,10 @@ pub enum ActionId {
 
 impl ActionId {
     /// Focusable control that exposes this legacy action.
+    #[cfg(test)]
     pub fn control(self) -> Option<ControlId> {
         Some(match self {
-            Self::OpenSaved => ControlId::OpenSaved,
+            Self::OpenSaved => return None,
             Self::ChooseImage => ControlId::BrowseImage,
             Self::AddOverlay => ControlId::AddOverlay,
             Self::RemoveOverlay => ControlId::RemoveOverlay,
@@ -194,7 +191,7 @@ impl ActionId {
             Self::MoveOverlayDown => ControlId::MoveOverlayDown,
             Self::Preview => ControlId::Preview,
             Self::EditOutput => ControlId::Output,
-            Self::RefreshDevices => ControlId::RefreshDevices,
+            Self::RefreshDevices => return None,
             Self::Save => ControlId::Save,
             Self::Flash => ControlId::Flash,
             Self::Quit => return None,
@@ -429,22 +426,11 @@ impl App {
     /// Visible controls for a tab in keyboard traversal order.
     pub fn visible_controls(&self, tab: Tab) -> Vec<ControlId> {
         match tab {
-            Tab::Flash => {
-                let mut controls = Vec::new();
-                if self.loaded_image.is_none()
-                    && self.draft.overlays.is_empty()
-                    && self.saved_copy.is_some()
-                {
-                    controls.push(ControlId::OpenSaved);
-                }
-                controls.extend([
-                    ControlId::BrowseImage,
-                    ControlId::DeviceList,
-                    ControlId::RefreshDevices,
-                    ControlId::Flash,
-                ]);
-                controls
-            }
+            Tab::Flash => vec![
+                ControlId::BrowseImage,
+                ControlId::DeviceList,
+                ControlId::Flash,
+            ],
             Tab::Customise => vec![
                 ControlId::BrowseImage,
                 ControlId::OverlayList,
@@ -868,18 +854,16 @@ impl App {
             .image_info()
             .is_some_and(|info| info.verification.deployable());
         let flash_reason = if !image {
-            "select a base image first".to_owned()
-        } else if selected_device.is_none() {
-            "select a destination card first (focus Devices and press Enter)".into()
-        } else if !device_fits {
-            "selected card is too small for this image".into()
-        } else if overlays && !plan_ready {
-            "overlay plan has conflicts, invalid entries or insufficient space".into()
-        } else if !overlays && !base_deployable {
+            "open a verified image first".to_owned()
+        } else if !base_deployable {
             self.image_info()
                 .and_then(|info| info.verification.deployment_blocker())
-                .map(|reason| format!("base image cannot be flashed: {reason}"))
-                .unwrap_or_else(|| "base image is not deployable".into())
+                .map(|reason| format!("image cannot be flashed: {reason}"))
+                .unwrap_or_else(|| "image is not deployable".into())
+        } else if selected_device.is_none() {
+            "select a destination card first (focus Destination and press Enter)".into()
+        } else if !device_fits {
+            "selected card is too small for this image".into()
         } else {
             "review and type the exact device path to confirm".into()
         };
@@ -895,10 +879,7 @@ impl App {
             "compose, verify and atomically publish a customised image".into()
         };
         let save_enabled = image && overlays && plan_ready && self.draft.output.is_some();
-        let flash_enabled = image
-            && selected_device.is_some()
-            && device_fits
-            && ((overlays && plan_ready) || (!overlays && base_deployable));
+        let flash_enabled = image && selected_device.is_some() && device_fits && base_deployable;
         let preview_reason = if !image {
             "select a base image first".into()
         } else if !overlays {
@@ -973,20 +954,8 @@ impl App {
             ActionItem {
                 id: ActionId::Flash,
                 label: selected_device
-                    .map(|device| {
-                        if self.direct_custom() {
-                            format!("Flash saved image to {}", device.path)
-                        } else {
-                            format!("Flash to {}", device.path)
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        if self.direct_custom() {
-                            "Flash saved image to selected SD card".into()
-                        } else {
-                            "Flash to selected SD card".into()
-                        }
-                    }),
+                    .map(|device| format!("Flash to {}", device.path))
+                    .unwrap_or_else(|| "Flash to selected SD card".into()),
                 enabled: flash_enabled,
                 hint: flash_reason,
             },
@@ -1030,7 +999,6 @@ impl App {
 
     fn activate_control(&mut self, control: ControlId) {
         match control {
-            ControlId::OpenSaved => self.use_saved_copy(),
             ControlId::BrowseImage => self.open_browser(BrowserPurpose::Image),
             ControlId::DeviceList => {
                 let Some(device) = self.devices.get(self.device_highlight).cloned() else {
@@ -1042,13 +1010,14 @@ impl App {
                     device.path,
                     device.display_name()
                 ));
-                if self.direct_custom() {
-                    self.focus_flash();
+                if self
+                    .actions()
+                    .iter()
+                    .any(|action| action.id == ActionId::Flash && action.enabled)
+                {
+                    self.select_tab(Tab::Flash);
+                    self.set_focus(ControlId::Flash);
                 }
-            }
-            ControlId::RefreshDevices => {
-                self.request_refresh();
-                self.notice = Some("Refreshing eligible devices...".into());
             }
             ControlId::Flash => {
                 if self.action_enabled(ActionId::Flash) {
@@ -1220,12 +1189,8 @@ impl App {
                 };
                 let request = DeployRequest {
                     image,
-                    overlays: self.draft.overlays.clone(),
-                    output: if self.draft.overlays.is_empty() {
-                        None
-                    } else {
-                        self.draft.output.clone()
-                    },
+                    overlays: Vec::new(),
+                    output: None,
                     flash: true,
                     device: Some(current),
                 };
@@ -1739,20 +1704,6 @@ impl App {
                 self.device_highlight = if start { 0 } else { self.devices.len() - 1 };
             }
             _ => {}
-        }
-    }
-
-    fn focus_flash(&mut self) {
-        if self
-            .actions()
-            .iter()
-            .any(|action| action.id == ActionId::Flash && action.enabled)
-        {
-            self.tab = Tab::Flash;
-            self.select_tab(Tab::Flash);
-            self.set_focus(ControlId::Flash);
-            self.notice =
-                Some("Card selected. Enter to review and confirm the exact device path.".into());
         }
     }
 

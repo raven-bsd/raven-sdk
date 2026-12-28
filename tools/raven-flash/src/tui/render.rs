@@ -16,18 +16,19 @@ use ratatui_glamour::{
     border::Border,
     color::{blend_1d, indexed_to_rgb, sample_gradient},
     surface::{centered_rect, render_gradient_rounded_panel},
+    table::{HEADER_ROW, Table},
 };
 use raven_flash_core::{Stage, human_bytes};
 use raven_overlay::ChangeKind;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
-    ActionItem, App, BrowserKind, BrowserPurpose, ControlId, Modal, ProgressState, Screen, YesNo,
+    ActionId, App, BrowserKind, BrowserPurpose, ControlId, Modal, ProgressState, Screen, YesNo,
 };
 use super::chrome;
 use super::theme::{DashboardTheme, gradient};
 
-fn glyph<'a>(ascii: bool, unicode: &'a str, ascii_glyph: &'a str) -> &'a str {
+pub(super) fn glyph<'a>(ascii: bool, unicode: &'a str, ascii_glyph: &'a str) -> &'a str {
     if ascii { ascii_glyph } else { unicode }
 }
 
@@ -82,13 +83,13 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         &hints,
         Style::new().fg(theme.muted),
     );
-    let _ = layout.action;
+    let action = layout.action;
     let body = layout.content;
     if body.height < 1 {
         return;
     }
     match app.screen {
-        Screen::Main => render_main(buf, body, app),
+        Screen::Main => render_main(buf, body, action, app),
         Screen::Browser => render_browser(buf, body, app),
         Screen::Preview => render_preview(buf, body, app),
         Screen::Progress => render_progress(buf, body, app),
@@ -98,262 +99,134 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
 }
 
-fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
-    let theme = app.theme;
-    if body.width < 40 || body.height < 8 {
-        render_compact_main(buf, body, app);
-        return;
+fn render_main(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
+    match app.tab {
+        super::app::Tab::Flash => super::flash_tab::render(buf, body, action, app),
+        super::app::Tab::Customise => render_customise(buf, body, action, app),
     }
-    // Image section.
-    let image_height = 4.min(body.height);
-    let image_area = Rect {
-        height: image_height,
-        ..body
-    };
-    let content = inset(section_rule(buf, image_area, app, "Image", ""));
-    let info = app.image_info();
-    let mut lines: Vec<(String, Style)> = Vec::new();
-    match info {
-        Some(info) => {
-            let path_style = if app.focus() == ControlId::BrowseImage {
-                Style::new().fg(theme.fg).bg(theme.selected)
-            } else {
-                Style::new().fg(theme.success[1])
-            };
-            let label = if app.direct_custom() {
-                "Custom image"
-            } else {
-                "Base image  "
-            };
-            lines.push((
-                format!(
-                    "{label} {}",
-                    path_tail(
-                        &info.path.display().to_string(),
-                        content.width.saturating_sub(13)
-                    )
-                ),
-                path_style,
-            ));
-            let arch = info
-                .architecture
-                .clone()
-                .or_else(|| {
-                    app.draft
-                        .plan
-                        .as_ref()
-                        .and_then(|plan| plan.target_arch.map(|arch| arch.label()))
-                })
-                .unwrap_or_else(|| "architecture unknown".into());
-            let platform = info.platform.as_deref().unwrap_or("platform unknown");
-            let profile = info.profile.as_deref().unwrap_or("profile unknown");
-            if app.direct_custom() {
-                lines.push((
-                    if let Some(device) = app.selected_device.as_ref() {
-                        format!(
-                            "Flash as-is  {} selected. Choose Flash to confirm the exact path.",
-                            device.path
-                        )
-                    } else {
-                        "Flash as-is  Overlays included. Select a card, then choose Flash.".into()
-                    },
-                    Style::new().fg(theme.success[1]),
-                ));
-            } else {
-                lines.push((
-                    format!(
-                        "Identity     {} {}  ·  {}  ·  {} / {}  ·  kernel {}",
-                        info.os_name,
-                        info.os_version.as_deref().unwrap_or("?"),
-                        profile,
-                        platform,
-                        arch,
-                        info.kernel_revision.as_deref().unwrap_or("unknown")
-                    ),
-                    Style::new().fg(theme.fg),
-                ));
-            }
-            let status = if info.verification.deployable() {
-                format!(
-                    "structural valid  ·  {}  ·  checksum {}  ·  {} bytes  ·  sha256 {}",
-                    info.verification.classification(),
-                    info.verification.checksum.label(),
-                    info.size,
-                    &info.sha256[..info.sha256.len().min(12)]
-                )
-            } else {
-                format!(
-                    "structural valid  ·  {}  ·  checksum {}  ·  {}",
-                    info.verification.classification(),
-                    info.verification.checksum.label(),
-                    info.verification
-                        .deployment_blocker()
-                        .unwrap_or_else(|| "not deployable".into())
-                )
-            };
-            let color = if info.verification.deployable() {
-                theme.success[1]
-            } else {
-                theme.warning[1]
-            };
-            lines.push((format!("Verification {status}"), Style::new().fg(color)));
-        }
-        None => {
-            if let Some(error) = &app.image_error {
-                lines.push((error.clone(), Style::new().fg(theme.error[1])));
-            } else if let Some((path, _)) = &app.saved_copy {
-                let folder = path.parent().unwrap_or(path).display().to_string();
-                lines.push((
-                    format!(
-                        "Saved image  {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    Style::new().fg(theme.highlight),
-                ));
-                lines.push((
-                    format!(
-                        "Folder       {}",
-                        path_tail(&folder, content.width.saturating_sub(13))
-                    ),
-                    Style::new().fg(theme.fg),
-                ));
-                lines.push((
-                    "s: verify and open as-is   v: full path   No overlays needed.".into(),
-                    Style::new().fg(theme.fg),
-                ));
-            } else {
-                lines.push((
-                    "Open an original or saved .img file. Look for [Custom] in the browser.".into(),
-                    Style::new().fg(theme.fg),
-                ));
-            }
-        }
-    }
-    draw_plain_lines(buf, content, &lines, 0);
-
-    let rest = Rect {
-        y: body.y + image_height,
-        height: body.height - image_height,
-        ..body
-    };
-    if rest.height == 0 {
-        return;
-    }
-    let actions = app.actions();
-    let actions_height = (actions.len() as u16 + 1)
-        .min(rest.height.saturating_sub(4).max(5))
-        .min(rest.height);
-    let upper_height = rest.height - actions_height;
-    let upper = Rect {
-        height: upper_height,
-        ..rest
-    };
-    let actions_area = Rect {
-        y: rest.y + upper_height,
-        height: actions_height,
-        ..rest
-    };
-    if upper.height >= 3 {
-        let left_width = (upper.width * 52 / 100)
-            .max(24)
-            .min(upper.width.saturating_sub(24));
-        let left = Rect {
-            width: left_width,
-            ..upper
-        };
-        let right = Rect {
-            x: upper.x + left_width,
-            width: upper.width - left_width,
-            ..upper
-        };
-        render_left_column(buf, left, app, &actions);
-        let devices_h = (upper.height * 3 / 5).max(2).min(upper.height);
-        let devices_area = Rect {
-            height: devices_h,
-            ..right
-        };
-        render_devices(buf, devices_area, app);
-        if upper.height > devices_h {
-            let changes_area = Rect {
-                y: right.y + devices_h,
-                height: upper.height - devices_h,
-                ..right
-            };
-            render_changes_summary(buf, changes_area, app);
-        }
-    }
-    render_actions(buf, actions_area, app);
 }
 
-fn render_compact_main(buf: &mut Buffer, body: Rect, app: &App) {
+fn render_customise(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let source_h = 4.min(body.height);
+    let output_h = 3.min(body.height.saturating_sub(source_h));
+    let summary_h = 3.min(body.height.saturating_sub(source_h + output_h));
+    let overlays_h = body.height.saturating_sub(source_h + output_h + summary_h);
+
+    let source_area = Rect {
+        height: source_h,
+        ..body
+    };
+    render_customise_source(buf, source_area, app);
+
+    let overlays_area = Rect {
+        y: body.y + source_h,
+        height: overlays_h,
+        ..body
+    };
+    if overlays_h > 0 {
+        render_customise_overlays(buf, overlays_area, app);
+    }
+
+    let summary_area = Rect {
+        y: body.y + source_h + overlays_h,
+        height: summary_h,
+        ..body
+    };
+    if summary_h > 0 {
+        render_customise_summary(buf, summary_area, app);
+    }
+
+    let output_area = Rect {
+        y: body.y + source_h + overlays_h + summary_h,
+        height: output_h,
+        ..body
+    };
+    if output_h > 0 {
+        render_customise_output(buf, output_area, app);
+    }
+
+    if let Some(action) = action {
+        render_customise_action(buf, action, app);
+    }
+}
+
+fn render_customise_source(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let mut lines = Vec::new();
-    lines.push((
-        match &app.loaded_image {
-            Some(opened) => format!(
-                "Image: {}",
-                path_tail(
-                    &opened.info.path.display().to_string(),
-                    body.width.saturating_sub(7)
-                )
-            ),
-            None => "Image: (none) — Enter to choose".into(),
-        },
-        Style::new().fg(theme.fg),
-    ));
-    let output = if app.direct_custom() {
-        "Custom: flash as-is".into()
+    let content = inset(section_rule(buf, area, app, "Source image", ""));
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let browse = "[ Browse ]";
+    let browse_width = browse.width() as u16;
+    let browse_x = content.right().saturating_sub(browse_width).max(content.x);
+    let focused = app.focus() == ControlId::BrowseImage;
+    let row_style = if focused {
+        Style::new().fg(theme.fg).bg(theme.selected)
     } else {
-        format!(
-            "Overlays: {}  Output: {}",
-            app.draft.overlays.len(),
-            app.draft
-                .output
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "(flash only)".into())
+        Style::new().fg(theme.fg)
+    };
+    fill_row(buf, content, content.y, row_style);
+    let (name, style) = if let Some(info) = app.image_info() {
+        (
+            info.path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| info.path.display().to_string()),
+            row_style,
+        )
+    } else {
+        (
+            "No source image selected.".to_owned(),
+            Style::new().fg(theme.muted),
         )
     };
-    lines.push((output, Style::new().fg(theme.muted)));
-    lines.push((
-        format!(
-            "Devices: {}  Plan: {}",
-            app.devices.len(),
-            app.draft
-                .plan
-                .as_ref()
-                .map(|plan| format!("{} paths", plan.changes.len()))
-                .unwrap_or_else(|| "none".into())
-        ),
-        Style::new().fg(theme.muted),
-    ));
-    for action in app.actions().iter() {
-        let selected = action
-            .id
-            .control()
-            .is_some_and(|control| app.focus() == control);
-        let style = if selected {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else if action.enabled {
-            Style::new().fg(theme.fg)
-        } else {
-            Style::new().fg(theme.muted)
-        };
-        lines.push((
-            format!("{}{}", if selected { "▸ " } else { "  " }, action.label),
-            style,
-        ));
+    let available = content.width.saturating_sub(browse_width + 1);
+    put(
+        buf,
+        content.x,
+        content.y,
+        available,
+        &shorten_suffix(&name, usize::from(available)),
+        style,
+    );
+    put(buf, browse_x, content.y, browse_width, browse, row_style);
+    if content.height > 1 {
+        let folder = app
+            .image_info()
+            .and_then(|info| {
+                info.path
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+            })
+            .unwrap_or_default();
+        put(
+            buf,
+            content.x,
+            content.y + 1,
+            content.width,
+            &path_tail(&folder, content.width),
+            Style::new().fg(theme.muted),
+        );
     }
-    draw_plain_lines(buf, body, &lines, 0);
+    if content.height > 2
+        && let Some(error) = &app.image_error
+    {
+        put(
+            buf,
+            content.x,
+            content.y + 2,
+            content.width,
+            error,
+            Style::new().fg(theme.error[1]),
+        );
+    }
 }
 
-fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[ActionItem]) {
+fn render_customise_overlays(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let overlays_h = area.height.saturating_sub(2).max(2).min(area.height);
-    let overlays_area = Rect {
-        height: overlays_h,
-        ..area
-    };
     let detail = format!(
         "{} director{}",
         app.draft.overlays.len(),
@@ -363,106 +236,168 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
             "ies"
         }
     );
-    let content = inset(section_rule(buf, overlays_area, app, "Overlays", &detail));
-    if app.draft.overlays.is_empty() {
-        draw_plain_lines(
-            buf,
-            content,
-            &[(
-                if app.direct_custom() {
-                    "Already included in the saved image.".into()
-                } else {
-                    "Optional: add a directory to customise an image.".into()
-                },
-                Style::new().fg(theme.muted),
-            )],
-            0,
-        );
-    } else {
-        let visible = usize::from(content.height);
-        let start = if visible == 0 {
-            0
-        } else {
-            app.draft
-                .selected_overlay
-                .saturating_sub(visible.saturating_sub(1))
-        };
-        for (y, (index, overlay)) in (content.y..).zip(
-            app.draft
-                .overlays
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(visible),
-        ) {
-            let selected = index == app.draft.selected_overlay;
-            let focused = app.focus() == ControlId::OverlayList && selected;
-            let style = if focused {
-                Style::new().fg(theme.fg).bg(theme.selected)
-            } else if selected {
-                Style::new().fg(theme.highlight)
-            } else {
-                Style::new().fg(theme.fg)
-            };
-            fill_row(buf, content, y, style);
-            let text = format!(
-                "{}{}. {}",
-                if selected { "▸ " } else { "  " },
-                index + 1,
-                overlay.display()
-            );
-            put(buf, content.x, y, content.width, &text, style);
-        }
+    let content = inset(section_rule(buf, area, app, "Overlays", &detail));
+    if content.width == 0 || content.height == 0 {
+        return;
     }
-    let output_area = Rect {
-        y: overlays_area.bottom(),
-        height: area.height.saturating_sub(overlays_h).clamp(1, 2),
-        ..area
+    let controls = [
+        ("[ Add ]", ControlId::AddOverlay, true),
+        (
+            "[ Remove ]",
+            ControlId::RemoveOverlay,
+            !app.draft.overlays.is_empty(),
+        ),
+        (
+            "[ Move up ]",
+            ControlId::MoveOverlayUp,
+            app.draft.selected_overlay > 0 && !app.draft.overlays.is_empty(),
+        ),
+        (
+            "[ Move down ]",
+            ControlId::MoveOverlayDown,
+            app.draft.overlays.len() > app.draft.selected_overlay.saturating_add(1),
+        ),
+        ("[ Preview ]", ControlId::Preview, app.draft.plan.is_some()),
+    ];
+    let focus = app.focus();
+    let selected_style = Style::new()
+        .fg(theme.fg)
+        .bg(theme.selected)
+        .add_modifier(Modifier::BOLD);
+    let enabled_style = Style::new().fg(theme.highlight);
+    let disabled_style = Style::new().fg(theme.muted);
+    let mut control_styles = Vec::new();
+    for (_, control, enabled) in &controls {
+        control_styles.push(if focus == *control {
+            selected_style
+        } else if *enabled {
+            enabled_style
+        } else {
+            disabled_style
+        });
+    }
+    let control_table = Table::new()
+        .row(controls.iter().map(|(label, _, _)| (*label).to_owned()))
+        .border(Border::empty())
+        .border_top(false)
+        .border_bottom(false)
+        .border_left(false)
+        .border_right(false)
+        .border_header(false)
+        .border_column(false)
+        .wrap(false)
+        .height(1)
+        .style_fn(move |_, column| control_styles.get(column).copied().unwrap_or(enabled_style));
+    let control_area = Rect {
+        height: 1.min(content.height),
+        ..content
     };
-    let content = inset(section_rule(buf, output_area, app, "Output", ""));
-    let style = if app.focus() == ControlId::Output {
-        Style::new().fg(theme.fg).bg(theme.selected)
-    } else {
-        Style::new().fg(theme.fg)
+    (&control_table).render(control_area, buf);
+    let list_area = Rect {
+        y: content.y + control_area.height,
+        height: content.height.saturating_sub(control_area.height),
+        ..content
     };
-    fill_row(buf, content, content.y, style);
-    let text = if app.loaded_image.is_none() {
-        "No output needed to flash an existing image.".into()
-    } else if app.direct_custom() {
-        "Direct flash · no new image required".to_owned()
-    } else {
-        let path = app
-            .draft
-            .output
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "(flash-only: compose temporary image)".into());
-        format!(
-            "Output image  {}",
-            path_tail(&path, content.width.saturating_sub(14))
-        )
-    };
-    put(buf, content.x, content.y, content.width, &text, style);
+    if list_area.height == 0 {
+        return;
+    }
+    if app.draft.overlays.is_empty() {
+        put(
+            buf,
+            list_area.x,
+            list_area.y,
+            list_area.width,
+            "No overlay directories. Choose Add overlay to append one.",
+            Style::new().fg(theme.muted),
+        );
+        return;
+    }
+    let rows: Vec<Vec<String>> = app
+        .draft
+        .overlays
+        .iter()
+        .enumerate()
+        .map(|(index, overlay)| {
+            let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                plan.changes
+                    .iter()
+                    .filter(|change| change.overlay_index == Some(index + 1))
+                    .count()
+            });
+            let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                plan.changes
+                    .iter()
+                    .filter(|change| change.overlay_index == Some(index + 1))
+                    .map(|change| change.size)
+                    .sum()
+            });
+            let path = overlay.display().to_string();
+            vec![
+                (index + 1).to_string(),
+                path_tail(&path, list_area.width.saturating_sub(18)),
+                if changes > 0 {
+                    changes.to_string()
+                } else {
+                    "—".into()
+                },
+                if changes > 0 {
+                    compact_size(size)
+                } else {
+                    "—".into()
+                },
+            ]
+        })
+        .collect();
+    let selected_overlay = app.draft.selected_overlay;
+    let focus_overlays = focus == ControlId::OverlayList;
+    let header_style = Style::new()
+        .fg(theme.highlight)
+        .add_modifier(Modifier::BOLD);
+    let selected_row = Style::new().fg(theme.fg).bg(theme.selected);
+    let normal = Style::new().fg(theme.fg);
+    let muted = Style::new().fg(theme.muted);
+    let table = Table::new()
+        .headers(["Priority", "Directory", "Files", "Size"])
+        .rows(rows)
+        .border(Border::empty())
+        .border_top(false)
+        .border_bottom(false)
+        .border_left(false)
+        .border_right(false)
+        .border_header(false)
+        .border_column(false)
+        .wrap(false)
+        .height(list_area.height)
+        .style_fn(move |row, column| {
+            if row == HEADER_ROW {
+                header_style
+            } else if focus_overlays && row as usize == selected_overlay {
+                selected_row
+            } else if column == 0 || column == 2 || column == 3 {
+                muted
+            } else {
+                normal
+            }
+        });
+    (&table).render(list_area, buf);
 }
 
-fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
+fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let detail = match &app.draft.plan {
-        Some(plan) => format!("{} paths", plan.changes.len()),
-        None => "no overlay".into(),
-    };
-    let content = inset(section_rule(buf, area, app, "Changes", &detail));
+    let content = inset(section_rule(buf, area, app, "Image filesystem", ""));
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
     let mut lines: Vec<(String, Style)> = Vec::new();
     match &app.draft.plan {
         Some(plan) => {
             lines.push((
                 format!(
-                    "+{} added  ~{} replaced  ={} unchanged  !{} conflict  x{} invalid",
+                    "{} additions · {} replacements · {} unchanged · {} conflicts",
                     plan.count(ChangeKind::Added),
                     plan.count(ChangeKind::Replaced),
                     plan.count(ChangeKind::Unchanged),
-                    plan.count(ChangeKind::Conflicting),
-                    plan.count(ChangeKind::Invalid)
+                    plan.count(ChangeKind::Conflicting) + plan.count(ChangeKind::Invalid)
                 ),
                 Style::new().fg(if plan.has_blocking_issues() {
                     theme.error[1]
@@ -473,48 +408,34 @@ fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
             if plan.space.sufficient {
                 lines.push((
                     format!(
-                        "capacity {}  ·  available {}  ·  required {}  ·  remaining {}",
-                        compact_size(plan.space.capacity_bytes),
-                        compact_size(plan.space.available_bytes),
+                        "{} required · {} available",
                         compact_size(plan.space.required_bytes),
-                        compact_size(plan.space.available_bytes - plan.space.required_bytes)
+                        compact_size(plan.space.available_bytes)
                     ),
                     Style::new().fg(theme.success[1]),
                 ));
             } else {
                 lines.push((
                     format!(
-                        "INSUFFICIENT SPACE: required {}  ·  available {}  ·  shortage {}",
+                        "Insufficient space: {} required · {} available",
                         compact_size(plan.space.required_bytes),
-                        compact_size(plan.space.available_bytes),
-                        compact_size(plan.space.shortage_bytes())
+                        compact_size(plan.space.available_bytes)
                     ),
                     Style::new().fg(theme.error[1]),
                 ));
             }
-            let arch = plan
-                .target_arch
-                .map(|arch| arch.label())
-                .unwrap_or_else(|| "unknown".into());
-            lines.push((
-                format!(
-                    "ELF target {arch}  ·  {} warnings  ·  {} missing libs",
-                    plan.warnings.len(),
-                    plan.missing_libraries.len()
-                ),
-                Style::new().fg(theme.muted),
-            ));
         }
         None => {
             if let Some(error) = &app.draft.plan_error {
                 lines.push((error.clone(), Style::new().fg(theme.error[1])));
+            } else if app.draft.overlays.is_empty() {
+                lines.push((
+                    "Add an overlay directory to stage changes.".into(),
+                    Style::new().fg(theme.muted),
+                ));
             } else {
                 lines.push((
-                    if app.direct_custom() {
-                        "Flash the verified copy without reapplying overlays.".into()
-                    } else {
-                        "Overlays are optional for a saved image.".into()
-                    },
+                    "No plan available. Select a verified source image.".into(),
                     Style::new().fg(theme.muted),
                 ));
             }
@@ -523,152 +444,105 @@ fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
     draw_plain_lines(buf, content, &lines, 0);
 }
 
-fn render_devices(buf: &mut Buffer, area: Rect, app: &App) {
+fn render_customise_output(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let detail = if app.devices.is_empty() && app.devices_note.is_some() {
-        "access issue".to_owned()
-    } else if app.devices.is_empty() {
-        "none eligible".to_owned()
-    } else {
-        format!("{} eligible", app.devices.len())
-    };
-    let content = inset(section_rule(buf, area, app, "Destinations", &detail));
-    if app.devices.is_empty() {
-        let mut lines: Vec<_> = app
-            .devices_note
-            .as_deref()
-            .unwrap_or("No eligible removable SD cards.")
-            .lines()
-            .map(|line| (line.to_owned(), Style::new().fg(theme.muted)))
-            .collect();
-        lines.push((
-            "r: refresh and unmount SD card | v: details".into(),
-            Style::new().fg(theme.muted),
-        ));
-        draw_plain_lines(buf, content, &lines, 0);
+    let content = inset(section_rule(buf, area, app, "Output image", ""));
+    if content.width == 0 || content.height == 0 {
         return;
     }
-    let mut y = content.y;
-    let bottom = content.bottom();
-    for (index, device) in app.devices.iter().enumerate() {
-        if y + 2 > bottom {
-            break;
-        }
-        let highlighted = app.focus() == ControlId::DeviceList && index == app.device_highlight;
-        let selected = app
-            .selected_device
+    let focused = app.focus() == ControlId::Output;
+    let style = if focused {
+        Style::new().fg(theme.fg).bg(theme.selected)
+    } else {
+        Style::new().fg(theme.fg)
+    };
+    fill_row(buf, content, content.y, style);
+    let change = "[ Change ]";
+    let change_width = change.width() as u16;
+    let x = content.right().saturating_sub(change_width).max(content.x);
+    let path = app
+        .draft
+        .output
+        .as_ref()
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+        .unwrap_or_else(|| "Not set".into());
+    let available = content.width.saturating_sub(change_width + 1);
+    put(
+        buf,
+        content.x,
+        content.y,
+        available,
+        &shorten_suffix(&path, usize::from(available)),
+        style,
+    );
+    put(buf, x, content.y, change_width, change, style);
+    if content.height > 1 {
+        let folder = app
+            .draft
+            .output
             .as_ref()
-            .is_some_and(|chosen| chosen.path == device.path && chosen.same_snapshot(device));
-        let style = if highlighted {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else {
-            Style::new().fg(theme.fg)
-        };
-        fill_row(buf, content, y, style);
-        let marker = if selected {
-            glyph(app.ascii, "●", "*")
-        } else if highlighted {
-            glyph(app.ascii, "▸", ">")
-        } else {
-            " "
-        };
+            .and_then(|path| path.parent().map(|parent| parent.display().to_string()))
+            .unwrap_or_default();
         put(
             buf,
             content.x,
-            y,
+            content.y + 1,
             content.width,
-            &format!(
-                "{marker} {}  {}  {}",
-                device.path,
-                device.display_name(),
-                decimal_gb(device.capacity)
-            ),
-            style,
+            &path_tail(&folder, content.width),
+            Style::new().fg(theme.muted),
         );
-        if y + 1 < bottom {
-            fill_row(buf, content, y + 1, style);
-            let mount = if device.mounted.is_empty() {
-                "not mounted".to_owned()
-            } else {
-                format!("mounted: {}", device.mounted.join(", "))
-            };
-            let extra = if selected { "  [selected]" } else { "" };
-            put(
-                buf,
-                content.x,
-                y + 1,
-                content.width,
-                &format!("    {}  ·  {mount}{extra}", device.transport),
-                Style::new()
-                    .fg(theme.muted)
-                    .bg(style.bg.unwrap_or(theme.surface)),
-            );
-        }
-        y += 2;
-    }
-    if let Some(note) = &app.devices_note {
-        for line in note.lines().take(usize::from(bottom.saturating_sub(y))) {
-            put(
-                buf,
-                content.x,
-                y,
-                content.width,
-                line,
-                Style::new().fg(theme.muted),
-            );
-            y += 1;
-        }
     }
 }
 
-fn render_actions(buf: &mut Buffer, area: Rect, app: &App) {
+fn render_customise_action(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let actions = app.actions();
-    let detail = format!(
-        "{} available",
-        actions.iter().filter(|action| action.enabled).count()
-    );
-    let content = inset(section_rule(buf, area, app, "Actions", &detail));
-    let visible = usize::from(content.height);
-    if visible == 0 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
-    let focus = app.focus();
-    let focused_index = actions
-        .iter()
-        .position(|action| action.id.control() == Some(focus));
-    let start = focused_index
-        .map(|index| index.saturating_sub(visible.saturating_sub(1)))
-        .unwrap_or(0);
-    for (y, action) in (content.y..).zip(actions.iter().skip(start).take(visible)) {
-        let selected = action.id.control() == Some(focus);
-        let style = if selected {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else if action.enabled {
-            Style::new().fg(theme.fg)
-        } else {
-            Style::new().fg(theme.muted)
-        };
-        fill_row(buf, content, y, style);
-        let prefix = if selected {
-            glyph(app.ascii, "▸ ", "> ")
-        } else {
-            "  "
-        };
-        let suffix = if selected {
-            format!("  {}", action.hint)
-        } else {
-            String::new()
-        };
-        put(
-            buf,
-            content.x,
-            y,
-            content.width,
-            &format!("{prefix}{}{suffix}", action.label),
-            style,
-        );
-    }
+    fill_row(buf, area, area.y, Style::new().bg(theme.surface));
+    let save = app
+        .actions()
+        .into_iter()
+        .find(|action| action.id == ActionId::Save);
+    let enabled = save.as_ref().is_some_and(|action| action.enabled);
+    let button = "[ Save image ]";
+    let button_width = button.width() as u16;
+    let button_style = if enabled {
+        Style::new()
+            .fg(theme.fg)
+            .bg(theme.success[0])
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.muted).bg(theme.surface)
+    };
+    let button_x = area
+        .right()
+        .saturating_sub(button_width.saturating_add(1))
+        .max(area.x);
+    put(buf, button_x, area.y, button_width, button, button_style);
+    let status = if enabled {
+        "Ready to compose.".to_owned()
+    } else {
+        save.map(|action| action.hint)
+            .unwrap_or_else(|| "Save is unavailable.".into())
+    };
+    let status_style = if enabled {
+        Style::new().fg(theme.success[1]).bg(theme.surface)
+    } else {
+        Style::new().fg(theme.muted).bg(theme.surface)
+    };
+    put(
+        buf,
+        area.x.saturating_add(1),
+        area.y,
+        button_x.saturating_sub(area.x.saturating_add(1)),
+        &status,
+        status_style,
+    );
 }
 
 fn render_browser(buf: &mut Buffer, body: Rect, app: &App) {
@@ -1704,7 +1578,13 @@ fn draw_modal_button(
     put(buf, x, area.y, area.width, label, style);
 }
 
-fn section_rule(buf: &mut Buffer, area: Rect, app: &App, label: &str, detail: &str) -> Rect {
+pub(super) fn section_rule(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    label: &str,
+    detail: &str,
+) -> Rect {
     let (_, body) = split_top(area, 1);
     if area.is_empty() {
         return body;
@@ -1881,7 +1761,7 @@ fn split_top(area: Rect, height: u16) -> (Rect, Rect) {
     )
 }
 
-fn inset(area: Rect) -> Rect {
+pub(super) fn inset(area: Rect) -> Rect {
     Rect::new(
         area.x + 1,
         area.y,
@@ -1890,7 +1770,7 @@ fn inset(area: Rect) -> Rect {
     )
 }
 
-fn shorten_suffix(text: &str, width: usize) -> String {
+pub(super) fn shorten_suffix(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
@@ -1909,7 +1789,7 @@ fn shorten_suffix(text: &str, width: usize) -> String {
     format!("...{}", &text[start..])
 }
 
-fn path_tail(path: &str, width: u16) -> String {
+pub(super) fn path_tail(path: &str, width: u16) -> String {
     let width = usize::from(width);
     if path.width() <= width {
         return path.to_owned();
@@ -1945,7 +1825,7 @@ fn wrap_result(lines: &[String], width: usize) -> Vec<String> {
     rows
 }
 
-fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, value: &str, style: Style) -> u16 {
+pub(super) fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, value: &str, style: Style) -> u16 {
     if width == 0 || !buf.area.contains(Position::new(x, y)) {
         return 0;
     }
@@ -1953,7 +1833,7 @@ fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, value: &str, style: Style) 
     end - x
 }
 
-fn fill_row(buf: &mut Buffer, area: Rect, y: u16, style: Style) {
+pub(super) fn fill_row(buf: &mut Buffer, area: Rect, y: u16, style: Style) {
     if y >= area.bottom() || area.width == 0 {
         return;
     }
@@ -1962,7 +1842,12 @@ fn fill_row(buf: &mut Buffer, area: Rect, y: u16, style: Style) {
     }
 }
 
-fn draw_plain_lines(buf: &mut Buffer, area: Rect, lines: &[(String, Style)], scroll: usize) {
+pub(super) fn draw_plain_lines(
+    buf: &mut Buffer,
+    area: Rect,
+    lines: &[(String, Style)],
+    scroll: usize,
+) {
     for (y, (text, style)) in (area.y..).zip(lines.iter().skip(scroll)) {
         if y >= area.bottom() {
             break;
@@ -1980,7 +1865,7 @@ fn change_color(kind: ChangeKind, theme: DashboardTheme) -> Color {
     }
 }
 
-fn decimal_gb(bytes: u64) -> String {
+pub(super) fn decimal_gb(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
     for next in ["KB", "MB", "GB", "TB"] {
@@ -1993,7 +1878,7 @@ fn decimal_gb(bytes: u64) -> String {
     format!("{value:.2} {unit}")
 }
 
-fn compact_size(bytes: u64) -> String {
+pub(super) fn compact_size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
     for next in ["KiB", "MiB", "GiB", "TiB"] {
