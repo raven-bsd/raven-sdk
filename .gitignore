@@ -1,4 +1,7 @@
 /target/
+/examples/demo-app/target/
+/examples/overlay/usr/bin/raven-demo
+/raven-toolchain-*.tgz
 /tutorial/build/
 /tutorial/overlay/usr/bin/raven-demo
 /tutorial/output/

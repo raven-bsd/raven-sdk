@@ -44,7 +44,7 @@ Rules for `.so` files:
   `DT_NEEDED` scanning. They still must exist at the path the application uses.
 
 Overlay preview checks ELF architecture and reports missing `DT_NEEDED`
-libraries found under `/lib`, `/usr/lib`, `/lib64`, `/usr/lib64`,
+libraries found under `/usr/lib`,
 `/usr/local/lib`, or explicit path names. It does **not** currently evaluate
 RPATH/RUNPATH or `dlopen()` paths, and missing-library warnings do not block
 composition. Static preview therefore does not prove that an application will

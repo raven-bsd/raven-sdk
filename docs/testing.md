@@ -60,14 +60,14 @@ used everywhere, including TUI tests.
 
 `tests/sdk-e2e/tests/real_image.rs` is `#[ignore]` because it needs an existing
 release image with sidecars. It is the focused end-to-end check required for
-real images:
+real images. Prepare the demo overlay using steps 1–4 in [the example](../examples/README.md) first:
 
 ```sh
 make verify-real-image REAL_IMAGE=/path/to/ravenbsd-rpi4-0.1-release.img
 ```
 
 It copies the image and sidecars into a temporary directory, composes
-`tutorial/overlay`, asserts the source and base copy hashes/sidecars are
+`examples/overlay`, asserts the source and base copy hashes/sidecars are
 unchanged, verifies developer-modified output metadata and structural/fsck
 integrity, checks GPT partitions, independently reads `/usr/bin/raven-demo` (executable mode preserved
 from the generated tutorial overlay, root:wheel, content, AArch64 ELF), `/etc/raven-demo.conf`, `/usr/share/raven-demo/message.txt`,

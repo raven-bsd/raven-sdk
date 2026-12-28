@@ -1,5 +1,21 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
-# RavenBSD SDK — standalone image composer and flasher
+# RavenBSD SDK
+
+Build a Rust app and put it on a copy of an existing RavenBSD image.
+Start with the [five-step example](examples/README.md).
+
+```sh
+make                       # show available commands
+make setup                 # enter the path to the toolchain .tgz
+make install
+raven-sdk build /path/to/my-app
+```
+
+`raven-sdk build` defaults to AArch64 release builds. For x86_64 use
+`raven-sdk build /path/to/my-app --target x86_64-unknown-ravenbsd`.
+The command runs Cargo from the application's directory and accepts Cargo
+options such as `--locked` or `--bin player`. Copy the executable from
+`target/<target>/release/` into `overlay/usr/bin/` when ready to deploy.
 
 `raven-flash` is a standalone host-side tool for inspecting, customising and
 safely deploying RavenBSD images. It composes overlays into the UFS root of an
@@ -7,10 +23,9 @@ existing image without mounting it, previews every filesystem change, publishes
 customised images atomically, and writes confirmed images to removable SD cards
 with full read-back verification.
 
-The SDK has no runtime dependency on a RavenBSD source checkout, Cargo, Python
-or an operating-system build. The distributed executable embeds all required
-functionality; portable filesystem, partition and theme code is consumed from
-pinned RavenBSD Git dependencies.
+The SDK includes the four portable RavenBSD crates it uses. No RavenBSD
+checkout or OS build is required. `raven-flash` runs independently of Cargo
+and the cross toolchain.
 
 ## Repository layout
 
@@ -21,7 +36,8 @@ crates/
   raven-flash-core/  Linux device safety, pipeline orchestration, write/verify
 tools/
   raven-flash/       CLI, non-interactive commands, rtop-styled ratatui TUI
-tutorial/          Rust demo app, overlay and cross-build script
+scripts/raven-sdk    Cargo application build command
+examples/            Rust demo app and overlay
 tests/sdk-e2e/       synthetic fixtures, end-to-end tests, real-image test
 docs/                CLI, overlay, composition, safety and testing reference
 ```
@@ -35,22 +51,31 @@ same without reimplementing safety or filesystem logic.
 Requirements for building:
 
 - Linux x86_64 host (initial supported platform).
-- Rust 1.97.1 (pinned by `rust-toolchain.toml`) with `clippy` and `rustfmt`.
-- `cargo-nextest` for `make test`.
+- A trusted RavenBSD toolchain archive with both application sysroots.
+  To build only the flasher, host Rust 1.97.1 also works.
+- For SDK development: host Rust with Clippy, rustfmt and cargo-nextest.
 - `libblkid` development files so the final executable links `libblkid`
   (Debian/Ubuntu: `libblkid-dev`; Fedora: `libblkid-devel`).
-- Network access for the pinned Git dependencies and crates.io on the first
-  build. `Cargo.lock` pins every dependency.
+- Access to crates.io for any dependencies missing from the local Cargo cache.
+
+`make setup TOOLCHAIN=/path/to/raven-toolchain-1.97.1.tgz` skips the prompt.
+Setup can install missing host build packages with confirmation on apt and
+dnf systems. It tests both targets offline, reuses a working toolchain and
+can repair it from the original archive. It leaves rustup untouched. The
+default location is `$XDG_DATA_HOME/raven-sdk` (normally
+`~/.local/share/raven-sdk`). Export `SDK_HOME` to override it for both
+setup and `raven-sdk`. Use archives only from trusted sources: setup executes
+the compiler and Cargo they contain.
 
 ```sh
-make            # build the workspace (debug)
+make build      # build the workspace (debug)
 make release    # build the standalone release executable
 make test       # cargo nextest run --locked --workspace
 make clippy     # cargo clippy --locked --workspace --all-targets -- -D warnings
-make install    # install target/release/raven-flash to $(PREFIX)/bin
+make install    # install both commands to $(PREFIX)/bin
 ```
 
-`make install` defaults to `/usr/local/bin` and supports `PREFIX` and `DESTDIR`.
+`make install` defaults to `~/.local/bin` and supports `PREFIX` and `DESTDIR`.
 The release artifact is `target/release/raven-flash`; users do not need Rust or
 Cargo to run it.
 
@@ -66,20 +91,21 @@ sufficient for exclusive block-device access and cache invalidation.
 raven-flash inspect /path/to/ravenbsd-rpi4-0.1-release.img
 raven-flash verify  /path/to/ravenbsd-rpi4-0.1-release.img
 
-# Cross-build the tutorial demo app into tutorial/overlay (see tutorial/README.md).
-./tutorial/build-overlay.sh
+# Build the demo, then stage the executable separately.
+raven-sdk build examples/demo-app
+cp examples/demo-app/target/aarch64-unknown-ravenbsd/release/raven-demo examples/overlay/usr/bin/
 
 # Preview an overlay without modifying anything.
 raven-flash preview /path/to/ravenbsd-rpi4-0.1-release.img \
-    --overlay tutorial/overlay
+    --overlay examples/overlay
 
 # Compose a customised image non-interactively (CI-friendly, meaningful exits).
 raven-flash compose /path/to/ravenbsd-rpi4-0.1-release.img \
-    --overlay tutorial/overlay --output /tmp/ravenbsd-custom.img
+    --overlay examples/overlay --output ravenbsd-custom.img
 
 # Interactive TUI on a terminal; physical flashing is only available here.
 raven-flash
-raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay tutorial/overlay
+raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay examples/overlay
 
 # List eligible removable SD cards (never writes or selects one).
 raven-flash list
@@ -122,7 +148,7 @@ make verify-real-image REAL_IMAGE=/path/to/ravenbsd-rpi4-0.1-release.img
 
 Tests use synthetic GPT+FAT+UFS images and synthetic device inventories. No
 physical device is accessed or discovered during `make test`. The real-image
-test composes `tutorial/overlay` into a copy, verifies the base image stayed
+test composes `examples/overlay` into a copy, verifies the base image stayed
 unchanged, checks developer metadata, and reads the resulting UFS files
 independently through the pinned `ufs-core` reader. See
 [docs/testing.md](docs/testing.md) for coverage and the QEMU note.

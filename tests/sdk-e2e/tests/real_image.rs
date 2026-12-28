@@ -47,7 +47,7 @@ fn real_release_image_copy_with_tutorial_overlay() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("tutorial/overlay");
+        .join("examples/overlay");
     assert!(
         tutorial.is_dir(),
         "missing tutorial overlay {}",
@@ -55,7 +55,7 @@ fn real_release_image_copy_with_tutorial_overlay() {
     );
     assert!(
         tutorial.join("usr/bin/raven-demo").is_file(),
-        "missing tutorial binary; run ./tutorial/build-overlay.sh first"
+        "missing demo binary; follow steps 1–4 in examples/README.md"
     );
 
     let opened = open_image(&base).unwrap();

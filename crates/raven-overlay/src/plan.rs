@@ -409,6 +409,16 @@ fn walk_overlay(
         };
         let target = normalize_target(&format!("/{rel}"))
             .map_err(|reason| anyhow::anyhow!("unsafe overlay path: {reason}"))?;
+        if relative.is_empty()
+            && matches!(
+                name_text.as_str(),
+                "bin" | "sbin" | "lib" | "lib64" | "libexec"
+            )
+        {
+            bail!(
+                "unsupported RavenBSD root path {target}: use /usr/bin, /usr/lib or /usr/libexec"
+            );
+        }
         let host = current.join(&name);
         let metadata = fs::symlink_metadata(&host)
             .with_context(|| format!("stat overlay entry {}", host.display()))?;
@@ -590,8 +600,8 @@ pub fn detect_image_arch(base: &OpenedImage) -> Result<(Option<ElfArch>, Option<
 }
 
 fn derive_target_arch(fs: &mut BaseFs) -> (Option<ElfArch>, Option<String>) {
-    let mut candidates: Vec<String> = vec!["/usr/bin/sh".into(), "/bin/sh".into()];
-    for directory in ["/usr/bin", "/bin", "/usr/sbin", "/usr/lib"] {
+    let mut candidates: Vec<String> = vec!["/usr/bin/sh".into()];
+    for directory in ["/usr/bin", "/usr/libexec", "/usr/lib"] {
         if let Ok(names) = fs.read_dir(directory) {
             for name in names.into_iter().take(256) {
                 candidates.push(format!("{directory}/{name}"));
@@ -1005,7 +1015,7 @@ pub fn plan_image(base: &OpenedImage, overlays: &[PathBuf]) -> Result<Plan> {
 
     // Check dynamic dependencies against the target image and planned overlay.
     let mut missing_libraries = Vec::new();
-    let search_dirs = ["/lib", "/usr/lib", "/lib64", "/usr/lib64", "/usr/local/lib"];
+    let search_dirs = ["/usr/lib", "/usr/local/lib"];
     for (elf_path, analysis) in &valid_elfs {
         for needed in &analysis.needed {
             let found = if needed.contains('/') {

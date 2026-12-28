@@ -6,7 +6,7 @@ absolute paths in the target UFS root. No manifest or special structure is
 required.
 
 ```text
-tutorial/overlay/
+examples/overlay/
 ├── usr/
 │   ├── bin/
 │   │   ├── raven-demo                -> /usr/bin/raven-demo
@@ -72,15 +72,15 @@ any `Conflicting` or `Invalid` entry; preview shows the reason inline.
 ## ELF validation
 
 The target architecture is derived from ELF files already present in the
-selected image (probing `/usr/bin/sh`, `/bin/sh` and entries of `/usr/bin`,
-`/bin`, `/usr/sbin`, `/usr/lib`). No platform or AArch64/Pi assumption is
+selected image (probing `/usr/bin/sh` and entries of `/usr/bin`,
+`/usr/libexec`, `/usr/lib`). No platform or AArch64/Pi assumption is
 hardcoded. Every overlay regular file beginning with the ELF magic is parsed:
 class, endianness and machine must match the derived target identity; malformed
 headers and mismatches are `Invalid`.
 
 For valid overlay ELF files, `DT_NEEDED` entries are reported when they cannot
-be found in the base image or the planned overlay under `/lib`, `/usr/lib`,
-`/lib64`, `/usr/lib64`, `/usr/local/lib` (or their explicit relative/absolute
+be found in the base image or the planned overlay under `/usr/lib`,
+`/usr/local/lib` (or their explicit relative/absolute
 path). Missing libraries are printed as warnings and do not block composition.
 Dependency reporting is best-effort; files larger than 64 MiB skip dynamic
 scanning (headers are still validated), and loader `RPATH`/`RUNPATH` rules and
@@ -108,8 +108,8 @@ Automatic filesystem resizing is intentionally not implemented.
 
 ## Example
 
-See [`tutorial/overlay`](../tutorial/overlay) and the
-[tutorial](../tutorial/README.md). The tutorial cross-builds a normal Rust
+See [`examples/overlay`](../examples/overlay) and the
+[tutorial](../examples/README.md). The tutorial cross-builds a normal Rust
 program, stages it as `/usr/bin/raven-demo` (an AArch64 executable), installs
 `/etc/raven-demo.conf`, `/usr/share/raven-demo/message.txt` and a symlink.
 Empty directories are supported by the same mapping (tested in the composition

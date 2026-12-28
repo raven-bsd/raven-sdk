@@ -1,0 +1,18 @@
+# RavenBSD SDK Make help manifest.
+group:Start
+setup|Prepare and test the SDK (TOOLCHAIN=/path/to/archive.tgz)
+help|Show available targets (default)
+group:Build
+build|Build the host workspace (alias: all)
+release|Build the optimised image composer and flasher
+group:Installation
+install|Install raven-sdk and raven-flash (PREFIX=~/.local)
+local-install|Install both commands under ~/.local/bin
+uninstall|Remove installed commands, retaining the toolchain
+group:Test
+check|Run Clippy and nextest
+test|Run workspace tests with nextest (alias: nextest)
+clippy|Check all targets with warnings denied
+fmt|Format the workspace
+fmt-check|Check formatting
+verify-real-image|Test composition on a copy (REAL_IMAGE=/path/to/image.img)

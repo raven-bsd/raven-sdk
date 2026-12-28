@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+set -eu
+usage='Usage: raven-sdk build PATH [--target aarch64-unknown-ravenbsd|x86_64-unknown-ravenbsd] [Cargo build options]'
+case ${1:-} in
+    help|-h|--help|'') echo "$usage"; exit 0 ;;
+    build) shift ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+[ "$#" -gt 0 ] || { echo "$usage" >&2; exit 2; }
+home=${SDK_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/raven-sdk}
+cargo=$home/current/bin/cargo
+[ -x "$cargo" ] || { echo 'Run make setup in the SDK checkout first.' >&2; exit 1; }
+cargo=$(realpath "$cargo")
+app=$1
+shift
+if [ -f "$app" ] && [ "$(basename "$app")" = Cargo.toml ]; then
+    app=$(dirname "$app")
+fi
+[ -f "$app/Cargo.toml" ] || { echo "No Cargo.toml in $app" >&2; exit 2; }
+target=aarch64-unknown-ravenbsd
+case ${1:-} in
+    --target) target=${2:?missing target}; shift 2 ;;
+    --target=*) target=${1#*=}; shift ;;
+esac
+case $target in
+    aarch64-unknown-ravenbsd|x86_64-unknown-ravenbsd) ;;
+    *) echo "Unsupported RavenBSD target: $target" >&2; exit 2 ;;
+esac
+for arg do
+    case $arg in --target|--target=*) echo 'Specify --target once immediately after PATH.' >&2; exit 2 ;; esac
+done
+CDPATH= cd -- "$app"
+"$cargo" build --release --target "$target" "$@"

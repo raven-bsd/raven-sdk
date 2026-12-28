@@ -2,6 +2,18 @@
 use super::*;
 
 #[test]
+fn overlay_cannot_reintroduce_legacy_root_directories() {
+    for name in ["bin", "sbin", "lib", "lib64", "libexec"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        assert!(scan_overlay(dir.path(), 0).is_err());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("usr/bin")).unwrap();
+    assert!(scan_overlay(dir.path(), 0).is_ok());
+}
+
+#[test]
 fn symlink_escape_detection_stays_inside_target() {
     assert!(validate_symlink_target("/usr/lib/libfoo.so", "/usr/bin/tool").is_ok());
     assert!(validate_symlink_target("../lib/libfoo.so", "/usr/bin/tool").is_ok());
