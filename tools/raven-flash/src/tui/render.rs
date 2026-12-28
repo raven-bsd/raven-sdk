@@ -82,9 +82,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         &hints,
         Style::new().fg(theme.muted),
     );
-    if let Some(action) = layout.action {
-        chrome::render_action_hint(buf, action, app, "");
-    }
+    let _ = layout.action;
     let body = layout.content;
     if body.height < 1 {
         return;
@@ -1758,8 +1756,7 @@ fn render_title(buf: &mut Buffer, area: Rect, app: &App) {
         Screen::Preview => "preview".into(),
         Screen::Progress => "deploy".into(),
     };
-    let context =
-        chrome::shorten_suffix(&context, usize::from(area.width.saturating_sub(16)).max(4));
+    let context = shorten_suffix(&context, usize::from(area.width.saturating_sub(16)).max(4));
     let mut segments = vec![
         (" Raven Flash ".to_owned(), first, theme.fg),
         (
@@ -1891,6 +1888,25 @@ fn inset(area: Rect) -> Rect {
         area.width.saturating_sub(2),
         area.height,
     )
+}
+
+fn shorten_suffix(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let mut remaining = width - 3;
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let Some(left) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
+            break;
+        };
+        start = index;
+        remaining = left;
+    }
+    format!("...{}", &text[start..])
 }
 
 fn path_tail(path: &str, width: u16) -> String {

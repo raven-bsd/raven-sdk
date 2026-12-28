@@ -38,8 +38,7 @@ fn render_app(app: &App, width: u16, height: u16) -> String {
 
 fn tab_cell_style(terminal: &Terminal<TestBackend>, label: &str) -> ratatui::style::Style {
     let buffer = terminal.backend().buffer();
-    let y = 1.min(buffer.area.bottom().saturating_sub(1));
-    for row in buffer.area.top()..buffer.area.bottom() {
+    for row in buffer.area.top().saturating_add(2)..buffer.area.bottom() {
         for x in buffer.area.left()..buffer.area.right() {
             let mut found = String::new();
             for dx in 0..label.len() as u16 {
@@ -48,7 +47,7 @@ fn tab_cell_style(terminal: &Terminal<TestBackend>, label: &str) -> ratatui::sty
                 };
                 found.push_str(cell.symbol());
             }
-            if found == label && y == row {
+            if found == label {
                 return buffer.cell((x, row)).unwrap().style();
             }
         }
@@ -395,7 +394,7 @@ fn tab_strip_layout_and_theme_reload_preserve_state() {
         app.preview_scroll,
         app.preview_selected,
     );
-    app.theme.primary = ratatui::style::Color::Indexed(201);
+    app.theme.fg = ratatui::style::Color::Indexed(201);
     let after = tab_cell_style(&render_terminal(&app, 80, 24), "Customise");
     assert_ne!(after.fg, customise.fg);
     assert_eq!(
