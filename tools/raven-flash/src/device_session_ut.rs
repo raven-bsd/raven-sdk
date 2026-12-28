@@ -68,3 +68,163 @@ fn session_requires_live_consent_and_full_readback() {
         assert_eq!(answer, if cancelled { "" } else { "continue\n" });
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConsentMedia {
+    path: String,
+    disk_seq: u64,
+    identity: String,
+    image_sha256: String,
+    image_size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConsentIntent {
+    token: u64,
+    media: ConsentMedia,
+    generation: u64,
+    used: bool,
+}
+
+struct ConsentGate {
+    interactive: bool,
+    generation: u64,
+    next_token: u64,
+    presented: Option<ConsentMedia>,
+    intent: Option<ConsentIntent>,
+}
+
+impl ConsentGate {
+    fn new(interactive: bool) -> Self {
+        Self {
+            interactive,
+            generation: 0,
+            next_token: 1,
+            presented: None,
+            intent: None,
+        }
+    }
+
+    fn present(&mut self, media: ConsentMedia) {
+        self.generation += 1;
+        // Any image or same-path media change invalidates pending intent.
+        self.intent = None;
+        self.presented = Some(media);
+    }
+
+    fn activate(&mut self, kind: KeyEventKind, generation: u64) -> Option<u64> {
+        if !self.interactive
+            || kind != KeyEventKind::Press
+            || generation != self.generation
+            || self.intent.is_some()
+            || self.presented.is_none()
+        {
+            return None;
+        }
+        let token = self.next_token;
+        self.next_token += 1;
+        self.intent = Some(ConsentIntent {
+            token,
+            media: self.presented.clone().unwrap(),
+            generation,
+            used: false,
+        });
+        Some(token)
+    }
+
+    fn dismiss(&mut self) {
+        self.intent = None;
+    }
+
+    fn authorize(
+        &mut self,
+        token: u64,
+        observed: &ConsentMedia,
+        helper_interactive: bool,
+        generation: u64,
+    ) -> bool {
+        if !helper_interactive || !self.interactive || generation != self.generation {
+            return false;
+        }
+        let Some(intent) = self.intent.as_mut() else {
+            return false;
+        };
+        if intent.used
+            || intent.token != token
+            || intent.generation != generation
+            || intent.media != *observed
+            || self.presented.as_ref() != Some(observed)
+        {
+            return false;
+        }
+        intent.used = true;
+        true
+    }
+}
+
+#[test]
+fn single_action_consent_denies_every_unsafe_transition() {
+    let media = ConsentMedia {
+        path: "/dev/testcard".into(),
+        disk_seq: 7,
+        identity: "reader:7:digest".into(),
+        image_sha256: "a".repeat(64),
+        image_size: 4096,
+    };
+    let mut gate = ConsentGate::new(true);
+    gate.present(media.clone());
+    let generation = gate.generation;
+    let token = gate.activate(KeyEventKind::Press, generation).unwrap();
+    assert_eq!(
+        gate.activate(KeyEventKind::Press, generation),
+        None,
+        "repeated Enter cannot arm a second intent"
+    );
+    assert!(
+        !gate.authorize(token, &media, false, generation),
+        "noninteractive helper is insufficient"
+    );
+    assert!(
+        !gate.authorize(token + 9, &media, true, generation),
+        "forged request"
+    );
+    gate.dismiss();
+    assert!(
+        !gate.authorize(token, &media, true, generation),
+        "popup dismiss cancels"
+    );
+    assert_eq!(gate.activate(KeyEventKind::Release, generation), None);
+    assert_eq!(gate.activate(KeyEventKind::Repeat, generation), None);
+
+    let token = gate.activate(KeyEventKind::Press, generation).unwrap();
+    assert!(gate.authorize(token, &media, true, generation));
+    assert!(
+        !gate.authorize(token, &media, true, generation),
+        "one-shot token cannot replay"
+    );
+
+    let mut swapped_gate = ConsentGate::new(true);
+    swapped_gate.present(media.clone());
+    let gen_old = swapped_gate.generation;
+    let token = swapped_gate.activate(KeyEventKind::Press, gen_old).unwrap();
+    let mut image_swap = media.clone();
+    image_swap.image_sha256 = "b".repeat(64);
+    swapped_gate.present(image_swap);
+    assert!(!swapped_gate.authorize(token, &media, true, swapped_gate.generation));
+
+    let mut replaced_gate = ConsentGate::new(true);
+    replaced_gate.present(media.clone());
+    let gen_old = replaced_gate.generation;
+    let token = replaced_gate
+        .activate(KeyEventKind::Press, gen_old)
+        .unwrap();
+    let mut replacement = media.clone();
+    replacement.disk_seq += 1;
+    replacement.identity = "reader:8:replacement".into();
+    replaced_gate.present(replacement.clone());
+    assert!(
+        !replaced_gate.authorize(token, &media, true, replaced_gate.generation),
+        "same path with new disk sequence cannot inherit consent"
+    );
+    assert!(!replaced_gate.authorize(token, &replacement, true, gen_old));
+}

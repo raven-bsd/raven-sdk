@@ -94,3 +94,43 @@ manifest atomically. The original image and its sidecars are never modified.
 Sidecars are unsigned consistency records, not authenticated provenance.
 Composed images are explicitly marked developer-modified and are never
 classified as official release images.
+
+## Single-action consent boundary review
+
+Status: **rollout blocked for replacing exact-path confirmation** (reviewed
+against the ticket 17 boundary). The live path still requires the exact typed
+device path in the privileged helper.
+
+The current trust split is deliberate: the normal-user TUI owns the terminal
+and decides which control was activated; `sudo` launches a separate helper
+which revalidates the media and reads its own interactive confirmation from the
+terminal before accepting the SHA-256 checked image snapshot. A TUI boolean, a
+CLI flag, an argv token, a pipe message, an auto-filled path or an `isatty`
+check would only prove what the caller claims, not what the user physically
+activated. No trusted interactive component currently observes the TUI Flash
+activation independently of the TUI process. Until a privileged broker owns
+the activation itself, replacing the exact-path gate would weaken the
+destructive-action boundary. Single-action cutover therefore remains blocked;
+the existing helper gate is unchanged.
+
+### Proposed single-action state/event table
+
+| State | Event | Required check | Result |
+|---|---|---|---|
+| Idle / unselected | Highlight or insert | Passive only | Stay unselected; no request |
+| Idle / unselected | Explicit selection (Enter) | Eligible snapshot fits verified image | `Selected`; never write |
+| Selected | Flash activation (fresh Press) | Rendered control + warning + exact image digest/size + full media snapshot + presentation generation; interactive component observes Press | One-shot intent created |
+| Selected | Release, Repeat, popup close, tab switch, stale generation | Same press must be fresh Press and current | No intent / cancelled |
+| Intent armed | Repeated Enter / duplicate activation | Intent already armed | Deny; no second intent |
+| Intent armed | Image swap, media removal/replacement, identity/capacity/mount/topology change, auth refusal, cancellation | Recompute displayed binding and generation | Invalidate intent; return unselected |
+| Intent armed | Forged/replayed token or noninteractive helper | Independent interactive observation + single-use token + current snapshot/digest | Deny; zero writes |
+| Authorized session | Final pre-write gate | Recheck eligibility, disk sequence, mounts, exclusive no-follow open, snapshot digest/size, final cancellation | Write once or reject before first byte |
+| Writing started | Display loss / disconnect | Helper retains device and finishes flush + read-back | Success only after complete read-back and helper exit |
+| Terminal | Helper exit / auth refusal / cancellation | Reclaim tty settings after join | Usable terminal; single error |
+
+### Executable negative checks
+
+`device_session_ut.rs` models the proposed gate as a pure state machine and
+asserts denial for repeated Enter, popup dismissal, noninteractive helper
+invocation, forged requests, replay, image swap and same-path media
+replacement. These tests do not change the live exact-path confirmation path.
