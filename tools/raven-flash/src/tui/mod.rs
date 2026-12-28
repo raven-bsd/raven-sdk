@@ -8,13 +8,15 @@ pub mod app;
 pub mod render;
 pub mod theme;
 
-use app::App;
+use crate::device_session::Session;
+use app::{App, Modal};
 use crossterm::{
     event::{self, Event, KeyEventKind},
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 use raven_flash_core::{
-    DeployResult, PipelineProgress, device_inventory, prepare_refresh, run_deploy,
+    DeployResult, PipelineProgress, device_inventory_with, prepare_refresh, run_deploy,
+    run_deploy_with,
 };
 use std::io;
 use std::path::PathBuf;
@@ -49,14 +51,28 @@ struct Worker {
     handle: Option<JoinHandle<()>>,
 }
 
-fn spawn_worker(request: raven_flash_core::DeployRequest, cancel: Arc<AtomicBool>) -> Worker {
+fn spawn_worker(
+    request: raven_flash_core::DeployRequest,
+    cancel: Arc<AtomicBool>,
+    session: Option<Session>,
+) -> Worker {
     let (sender, receiver) = channel();
     let thread_cancel = cancel.clone();
     let handle = thread::spawn(move || {
-        let result = run_deploy(&request, &thread_cancel, &mut |sample| {
+        let mut report = |sample| {
             let _ = sender.send(WorkerMessage::Progress(sample));
-        })
-        .map_err(|error| error.to_string());
+        };
+        let result = if let Some(mut session) = session {
+            run_deploy_with(
+                &request,
+                &thread_cancel,
+                &mut report,
+                |device, image, progress| session.transfer(device, image, &thread_cancel, progress),
+            )
+        } else {
+            run_deploy(&request, &thread_cancel, &mut report)
+        }
+        .map_err(|error| format!("{error:#}"));
         let _ = sender.send(WorkerMessage::Done(result));
     });
     Worker {
@@ -87,24 +103,36 @@ fn terminal_hangup(error: &io::Error) -> bool {
     )
 }
 
-fn authorize_unmount(
+fn authorize(
     terminal: &mut ratatui::DefaultTerminal,
     path: &str,
     key: &str,
-) -> anyhow::Result<()> {
+    probe: bool,
+) -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
     // Return the terminal to sudo. Never read credentials into the TUI or
     // elevate image composition, the browser, or the interactive application.
     ratatui::restore();
-    eprintln!("Raven Flash: authorization required to unmount {path}.");
+    let (operation, flag) = if probe {
+        ("inspect", "--probe-card")
+    } else {
+        ("unmount", "--unmount-identified-card")
+    };
+    eprintln!("Raven Flash: authorization required to {operation} {path}.");
     let result = std::process::Command::new("/usr/bin/sudo")
         .arg("--")
         .arg(exe)
-        .args(["--unmount-identified-card", key])
-        .status();
+        .args([flag, key])
+        .stdin(std::process::Stdio::inherit())
+        .output();
     *terminal = ratatui::try_init()?;
-    anyhow::ensure!(result?.success(), "{path}: unmount denied or failed");
-    Ok(())
+    let output = result?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{operation} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
@@ -112,9 +140,11 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
     let mut theme_stamp = theme::source_stamp();
+    let mut authorized = false;
     let result = (|| -> io::Result<()> {
         loop {
             if let Some((minimum, prepare)) = app.take_discovery_request() {
+                let mut failed = false;
                 if prepare {
                     let selected = app
                         .selected_device
@@ -122,7 +152,9 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                         .map(|d| (d.name.as_str(), d.disk_seq));
                     app.notice = Some(
                         match prepare_refresh(minimum, selected, |path, key| {
-                            authorize_unmount(terminal, path, key)
+                            authorize(terminal, path, key, false)
+                                .map(|_| ())
+                                .inspect_err(|_| failed = true)
                         }) {
                             Ok(Some(path)) => format!("{path} unmounted. Destinations refreshed."),
                             Ok(None) => "SD cards refreshed.".into(),
@@ -130,7 +162,16 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                         },
                     );
                 }
-                match device_inventory(minimum) {
+                match device_inventory_with(minimum, |path, key| {
+                    anyhow::ensure!(
+                        !failed && (prepare || authorized),
+                        "press r to authorize card access"
+                    );
+                    let result = authorize(terminal, path, key, true);
+                    authorized = result.is_ok();
+                    failed = !authorized;
+                    result
+                }) {
                     Ok((devices, notes)) => {
                         let note = (!notes.is_empty()).then(|| notes.join("\n"));
                         app.set_devices(devices, note);
@@ -142,12 +183,35 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                 }
                 dirty = true;
             }
+            let mut session = None;
+            if let Some(Modal::ConfirmDevice { device_index, .. }) = &app.modal
+                && let Some(identity) = app
+                    .devices
+                    .get(*device_index)
+                    .and_then(|d| d.authorized_identity())
+            {
+                ratatui::restore();
+                let result = Session::start(identity);
+                *terminal = ratatui::try_init()?;
+                match result {
+                    Ok(Some((authorized, typed))) => {
+                        app.confirm_authorized(typed);
+                        session = Some(authorized);
+                    }
+                    Ok(None) => app.confirm_authorized(String::new()),
+                    Err(error) => {
+                        app.modal = None;
+                        app.notice = Some(format!("Card authorization failed: {error:#}"));
+                    }
+                }
+                dirty = true;
+            }
             if let Some(request) = app.take_worker_request() {
                 let cancel = app
                     .cancel_flag
                     .clone()
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                worker = Some(spawn_worker(request, cancel));
+                worker = Some(spawn_worker(request, cancel, session));
                 dirty = true;
             }
             if let Some(active) = worker.as_ref() {

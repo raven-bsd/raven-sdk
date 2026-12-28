@@ -37,10 +37,10 @@ fn blocked_card_is_visible_but_cannot_be_selected() {
     let mut app = App::new(false, DashboardTheme::default());
     app.set_devices(
         vec![],
-        Some("/dev/sdc (mounted): device access denied".into()),
+        Some("/dev/sdc: press r to authorize card access".into()),
     );
     let text = render_app(&app, 120, 40);
-    assert!(text.contains("/dev/sdc (mounted): device access denied"));
+    assert!(text.contains("/dev/sdc: press r to authorize card access"));
     assert!(!text.contains("No eligible removable SD cards"));
     assert!(
         app.diagnostics_lines()

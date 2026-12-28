@@ -35,12 +35,12 @@ card or the sole matching candidate. With several candidates, select one first.
 The browser's refresh key only reloads the directory. Refresh never opens a
 device for writing and clears any prior selection.
 
-If probing or unmounting needs authorization, the terminal returns to `sudo`
-for a single unmount operation. The helper repeats discovery and matches the
-device name, kernel disk sequence, capacity and mount IDs before probing and
-detaching eligible desktop mounts. A busy filesystem stops preparation.
-Authorization does not grant the TUI raw device access. A card that still
-cannot be probed appears with an access error and cannot be selected for writing.
+If Linux denies raw access, press `r` to authorize device operations through
+`sudo`. This works for mounted and unmounted cards. The helper repeats discovery
+and matches the device name, kernel disk sequence, capacity and mount IDs before
+probing or detaching eligible desktop mounts. A busy filesystem stops preparation.
+The read-only probe returns a fingerprint of the complete card inventory,
+including partition signatures. A denied probe or changed card stays unselectable.
 
 ## Write preparation
 
@@ -58,8 +58,15 @@ and verified as an immutable snapshot before any destination write begins.
 
 ## Confirmation and transfer
 
-In the TUI the user explicitly selects a card, chooses the flash action, and
-types the exact device path shown in the dialog. Empty Enter or Escape cancels;
+In the TUI the user explicitly selects a card and chooses the flash action.
+For a normal user, `sudo` starts a single-card session. Its interactive
+terminal prompt requires the exact device path after rechecking the fingerprint.
+The image browser, overlay processing, composition and verification continue
+as the normal user. Only a bounded, SHA-256 checked snapshot crosses the private
+socket. The helper verifies the fingerprint again, then uses the same exclusive
+open, cancellation check, cache flush and full read-back as the direct path.
+The session refuses a missing terminal or socket. Device permissions and group
+membership are unchanged. Empty Enter or Escape cancels;
 a wrong path remains in the dialog with an inline error. The warning states that
 writing erases the selected card.
 

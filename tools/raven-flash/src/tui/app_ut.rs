@@ -269,6 +269,29 @@ fn quit_modal_defaults_to_no_and_requires_confirmation() {
 }
 
 #[test]
+fn authorized_dialog_still_checks_the_exact_selected_path() {
+    let fixture = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(fixture.fixture.image.clone());
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.focus = MainFocus::Devices;
+    press(&mut app, KeyCode::Enter);
+    activate_action(&mut app, ActionId::Flash);
+    app.confirm_authorized("/dev/sdd".into());
+    assert!(app.take_worker_request().is_none());
+    app.confirm_authorized(String::new());
+    assert!(app.take_worker_request().is_none());
+    assert!(app.modal.is_none());
+    activate_action(&mut app, ActionId::Flash);
+    app.confirm_authorized("/dev/sdc".into());
+    let request = app.take_worker_request().unwrap();
+    assert_eq!(request.device.unwrap().path, "/dev/sdc");
+}
+
+#[test]
 fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
     let workspace = workspace(183, true);
     let mut app = base_app();

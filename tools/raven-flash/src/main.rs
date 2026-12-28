@@ -7,19 +7,30 @@
 #![deny(unsafe_code)]
 
 mod cli;
+mod device_session;
 mod tui;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Narrow, interactive sudo entry point. No image, overlay or write operation.
+    // Internal terminal-only operations. No image or device paths are accepted.
     if let [option, key] = args.as_slice()
-        && option == "--unmount-identified-card"
+        && matches!(
+            option.as_str(),
+            "--unmount-identified-card" | "--probe-card" | "--card-session"
+        )
     {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
             std::process::exit(2);
         }
-        if let Err(error) = raven_flash_core::unmount_identified_card(key) {
+        let result = match option.as_str() {
+            "--probe-card" => {
+                raven_flash_core::probe_identified_card(key).map(|id| println!("{id}"))
+            }
+            "--unmount-identified-card" => raven_flash_core::unmount_identified_card(key),
+            _ => device_session::serve(key),
+        };
+        if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);
         }

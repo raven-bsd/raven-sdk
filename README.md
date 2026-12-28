@@ -106,8 +106,9 @@ overlays, shared Cargo caches, rustup and host packages are left alone.
 
 Runtime dependencies of the release executable: a compatible 64-bit Linux
 system with glibc, `libgcc_s.so.1`, `libblkid.so.1`, procfs, sysfs, udev data under `/run/udev`,
-and Linux 5.16 or later (disk sequence ioctls). Flashing requires privileges
-sufficient for exclusive block-device access and cache invalidation.
+and Linux 5.16 or later (disk sequence ioctls). Launch `raven-flash` as your
+normal user. Press `r` on the dashboard to authorize a blocked card through
+`sudo`. A physical write requires a separate exact-path confirmation.
 
 ## Quick start
 

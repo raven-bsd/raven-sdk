@@ -172,25 +172,17 @@ fn flash_stage(stage: FlashStage) -> Stage {
     }
 }
 
-fn flash_image(
-    device: &Device,
-    bytes: &[u8],
-    cancel: &AtomicBool,
-    progress: &mut dyn FnMut(PipelineProgress),
-) -> Result<()> {
-    check_cancel(cancel)?;
-    flash_bytes(device, bytes, Some(cancel), &mut |event| {
-        progress(PipelineProgress {
-            stage: flash_stage(event.stage),
-            done: event.done,
-            total: event.total,
-            message: event
-                .message
-                .unwrap_or_else(|| flash_stage(event.stage).label().to_owned()),
-            bytes_per_second: event.bytes_per_second,
-            eta_seconds: event.eta_seconds,
-        });
-    })
+fn transfer_progress(event: crate::FlashProgress) -> PipelineProgress {
+    PipelineProgress {
+        stage: flash_stage(event.stage),
+        done: event.done,
+        total: event.total,
+        message: event
+            .message
+            .unwrap_or_else(|| flash_stage(event.stage).label().to_owned()),
+        bytes_per_second: event.bytes_per_second,
+        eta_seconds: event.eta_seconds,
+    }
 }
 
 /// Execute composition, verification, optional save and optional physical flash.
@@ -201,6 +193,23 @@ pub fn run_deploy(
     request: &DeployRequest,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(PipelineProgress),
+) -> Result<DeployResult> {
+    run_deploy_with(request, cancel, progress, |device, snapshot, report| {
+        flash_bytes(device, &snapshot.bytes, Some(cancel), report)
+    })
+}
+
+/// Keep image preparation in the frontend process when a separate device
+/// session performs the confirmed transfer. Only verified snapshots reach it.
+pub fn run_deploy_with(
+    request: &DeployRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(PipelineProgress),
+    transfer: impl FnOnce(
+        &Device,
+        &raven_image::FlashImage,
+        &mut dyn FnMut(crate::FlashProgress),
+    ) -> Result<()>,
 ) -> Result<DeployResult> {
     check_cancel(cancel)?;
     ensure!(
@@ -364,7 +373,10 @@ pub fn run_deploy(
             bytes_per_second: 0.0,
             eta_seconds: 0.0,
         });
-        flash_image(device, &flash_image_data.bytes, cancel, progress)?;
+        check_cancel(cancel)?;
+        transfer(device, &flash_image_data, &mut |event| {
+            progress(transfer_progress(event))
+        })?;
     }
 
     progress(PipelineProgress {

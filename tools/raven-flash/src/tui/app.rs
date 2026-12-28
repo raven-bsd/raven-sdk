@@ -870,6 +870,15 @@ impl App {
         }
     }
 
+    /// Validate the literal response from the authorized terminal dialog
+    /// through the same selection and exact-path checks as the local dialog.
+    pub(super) fn confirm_authorized(&mut self, typed: String) {
+        if let Some(Modal::ConfirmDevice { input, .. }) = &mut self.modal {
+            *input = typed;
+            self.confirm_device();
+        }
+    }
+
     fn confirm_device(&mut self) {
         let Some(Modal::ConfirmDevice {
             device_index,
@@ -1093,10 +1102,6 @@ impl App {
         }
         if let Some(note) = &self.devices_note {
             lines.extend(note.lines().map(str::to_owned));
-            if note.contains("device access denied") {
-                lines.push("Unmounting does not grant raw device access.".into());
-                lines.push("The device probe requires permission to read the entire card.".into());
-            }
         }
         if !self.devices.is_empty() {
             lines.push(String::new());

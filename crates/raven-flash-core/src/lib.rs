@@ -15,8 +15,12 @@ mod transfer;
 #[path = "lib_ut.rs"]
 mod tests;
 
-pub use linux::{prepare_refresh, unmount_identified_card};
-pub use pipeline::{DeployRequest, DeployResult, PipelineProgress, Stage, run_deploy};
+pub use linux::{
+    prepare_refresh, probe_identified_card, revalidate_identity, unmount_identified_card,
+};
+pub use pipeline::{
+    DeployRequest, DeployResult, PipelineProgress, Stage, run_deploy, run_deploy_with,
+};
 pub use raven_image::{
     FlashImage, ImageInfo, human_bytes, load_for_flash, open_image, verify_image,
 };
@@ -64,6 +68,7 @@ pub struct Device {
     /// Kernel partitions.
     pub partitions: Vec<DevicePartition>,
     card: Option<linux::Card>,
+    authorized_identity: Option<String>,
 }
 
 impl PartialEq for Device {
@@ -79,6 +84,11 @@ impl PartialEq for Device {
 impl Eq for Device {}
 
 impl Device {
+    /// Full device fingerprint returned by a separate privileged probe, if required.
+    pub fn authorized_identity(&self) -> Option<&str> {
+        self.authorized_identity.as_deref()
+    }
+
     /// Compact card summary (path, manufacturer/model, decimal capacity).
     pub fn summary(&self) -> String {
         if let Some(card) = &self.card {
@@ -153,6 +163,7 @@ impl Device {
             mounted: mounted.iter().map(|value| (*value).to_owned()).collect(),
             partitions: Vec::new(),
             card: None,
+            authorized_identity: None,
         }
     }
 }
@@ -194,6 +205,7 @@ impl From<linux::Card> for Device {
             mounted: card.mount_paths(),
             partitions,
             card: Some(card),
+            authorized_identity: None,
         }
     }
 }
@@ -213,8 +225,15 @@ pub fn discover_devices(
 
 /// Read-only TUI inventory. Probe failures are shown separately from eligible cards.
 pub fn device_inventory(minimum: u64) -> Result<(Vec<Device>, Vec<String>)> {
-    let (cards, notes) = linux::inventory(minimum)?;
-    Ok((cards.into_iter().map(Device::from).collect(), notes))
+    device_inventory_with(minimum, |_, _| bail!("press r to authorize card access"))
+}
+
+/// Request a privileged read-only probe only when the local probe lacks access.
+pub fn device_inventory_with(
+    minimum: u64,
+    authorize: impl FnMut(&str, &str) -> Result<String>,
+) -> Result<(Vec<Device>, Vec<String>)> {
+    linux::inventory(minimum, authorize)
 }
 
 /// Validate the exact device-path confirmation.
@@ -237,7 +256,7 @@ pub fn confirm_destination<'a>(input: &str, devices: &'a [Device]) -> Result<Opt
 }
 
 /// Flash stage reported to a progress observer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FlashStage {
     /// Unmounting a confirmed card partition.
     Unmounting,
@@ -254,7 +273,7 @@ pub enum FlashStage {
 }
 
 /// Flash progress event.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FlashProgress {
     /// Stage label.
     pub stage: FlashStage,
@@ -294,6 +313,18 @@ pub fn flash_bytes(
     cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(FlashProgress),
 ) -> Result<()> {
+    flash_bytes_checked(device, bytes, cancel, progress, || Ok(()))
+}
+
+/// As `flash_bytes`, with a final cancellation check after exclusive open
+/// and before the first write. The check must succeed to start the transfer.
+pub fn flash_bytes_checked(
+    device: &Device,
+    bytes: &[u8],
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(FlashProgress),
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let card = device
         .card
         .as_ref()
@@ -327,6 +358,7 @@ pub fn flash_bytes(
     if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         bail!("cancelled");
     }
+    before_write()?;
     transfer::transfer_with_progress(
         &mut file,
         bytes,

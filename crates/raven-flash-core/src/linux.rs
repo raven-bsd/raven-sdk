@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 enum Medium {
     Sd(String),
     UsbSd,
@@ -22,7 +22,7 @@ enum Medium {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Slot {
     lun: u64,
     dev: String,
@@ -30,7 +30,7 @@ struct Slot {
     removable: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 struct Node {
     name: String,
     dev: String,
@@ -41,7 +41,7 @@ struct Node {
     children: Vec<Node>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Card {
     pub name: String,
     dev: String,
@@ -62,7 +62,7 @@ pub struct Card {
     mounts: Vec<Mount>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Mount {
     id: u64,
     dev: String,
@@ -713,27 +713,83 @@ fn permission_denied(error: &anyhow::Error) -> bool {
 }
 
 /// Return only fully probed destinations, plus separate non-selectable explanations.
-pub(crate) fn inventory(minimum: u64) -> Result<(Vec<Card>, Vec<String>)> {
-    let mut cards = candidates(false, minimum, &mut |_| {})?;
+pub(crate) fn inventory(
+    minimum: u64,
+    authorize: impl FnMut(&str, &str) -> Result<String>,
+) -> Result<(Vec<crate::Device>, Vec<String>)> {
+    let cards = candidates(false, minimum, &mut |_| {})?;
+    Ok(probe_inventory(cards, Card::probe, inspect, authorize))
+}
+
+fn probe_inventory(
+    cards: Vec<Card>,
+    mut probe: impl FnMut(&mut Card) -> Result<()>,
+    mut inspect_card: impl FnMut(&str) -> Result<Card>,
+    mut authorize: impl FnMut(&str, &str) -> Result<String>,
+) -> (Vec<crate::Device>, Vec<String>) {
+    let mut devices = Vec::new();
     let mut notes = Vec::new();
-    cards.retain_mut(|card| match card.probe() {
-        Ok(()) => true,
-        Err(error) => {
-            let path = card.device_path();
-            notes.push(if permission_denied(&error) {
-                let state = if card.mounts.is_empty() {
-                    "unmounted"
-                } else {
-                    "mounted"
-                };
-                format!("{path} ({state}): device access denied")
-            } else {
-                format!("{path}: {error:#}")
-            });
-            false
+    for mut card in cards {
+        let path = card.device_path();
+        let before = card.clone();
+        let result = match probe(&mut card) {
+            // A successful read does not grant exclusive write access or
+            // BLKFLSBUF. Keep those operations in the authorized helper.
+            // SAFETY: geteuid has no arguments and no memory side effects.
+            Ok(()) if unsafe { libc::geteuid() } != 0 => {
+                fingerprint(&card).and_then(|token| authorized_device(card, token))
+            }
+            Ok(()) => Ok(crate::Device::from(card)),
+            Err(error) if permission_denied(&error) => authorize(&path, &identity(&before))
+                .and_then(|token| {
+                    same(&before, Some(&inspect_card(&before.name)?))?;
+                    authorized_device(before, token)
+                }),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(device) => devices.push(device),
+            Err(error) => notes.push(format!("{path}: {error:#}")),
         }
-    });
-    Ok((cards, notes))
+    }
+    (devices, notes)
+}
+
+fn authorized_device(card: Card, token: String) -> Result<crate::Device> {
+    ensure!(
+        token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid card probe response"
+    );
+    let mut device = crate::Device::from(card);
+    // The local metadata alone never qualifies as a live write handle.
+    device.card = None;
+    device.authorized_identity = Some(token);
+    Ok(device)
+}
+
+fn fingerprint(card: &Card) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(card)?)))
+}
+
+/// Read-only probe of a topology-checked candidate, bound to its full inventory.
+pub fn probe_identified_card(key: &str) -> Result<String> {
+    let mut card = candidates(false, 0, &mut |_| {})?
+        .into_iter()
+        .find(|c| identity(c) == key)
+        .context("card changed before probe")?;
+    card.probe()?;
+    fingerprint(&card)
+}
+
+/// Re-probe from scratch; no caller-supplied path is ever opened.
+pub fn revalidate_identity(token: &str) -> Result<crate::Device> {
+    for card in discover(false, 0, &mut |_| {})? {
+        if fingerprint(&card)? == token {
+            return Ok(card.into());
+        }
+    }
+    bail!("card, partitions or mounts changed; refresh and select again")
 }
 
 // The helper accepts an identity, never an arbitrary device or mount path.

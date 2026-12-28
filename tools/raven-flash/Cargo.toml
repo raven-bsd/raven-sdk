@@ -24,6 +24,7 @@ raven-theme = { workspace = true, features = ["config"] }
 ratatui.workspace = true
 ratatui-glamour.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]

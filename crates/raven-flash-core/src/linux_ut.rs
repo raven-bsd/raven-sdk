@@ -231,6 +231,71 @@ fn refresh_only_prepares_a_unique_or_explicitly_selected_card() {
 }
 
 #[test]
+fn permission_denial_can_only_be_resolved_by_a_matching_authorized_probe() {
+    let denied = |_: &mut Card| Err(io::Error::from_raw_os_error(libc::EACCES).into());
+    let authorize = |path: &str, key: &str| {
+        assert_eq!(path, "/dev/mmcblk1");
+        assert_eq!(key, identity(&card()));
+        fingerprint(&card())
+    };
+    let (devices, notes) = probe_inventory(vec![card()], denied, |_| Ok(card()), authorize);
+    assert_eq!(devices.len(), 1);
+    assert!(devices[0].authorized_identity().is_some());
+    assert!(notes.is_empty());
+    let (devices, notes) = probe_inventory(
+        vec![card()],
+        denied,
+        |_| {
+            let mut replacement = card();
+            replacement.seq += 1;
+            Ok(replacement)
+        },
+        authorize,
+    );
+    assert!(devices.is_empty());
+    assert!(notes[0].contains("changed"));
+    let (devices, notes) = probe_inventory(
+        vec![card()],
+        denied,
+        |_| panic!("denied"),
+        |_, _| bail!("cancelled"),
+    );
+    assert!(devices.is_empty());
+    assert!(notes[0].contains("cancelled"));
+    let (devices, _) = probe_inventory(
+        vec![card()],
+        |_| bail!("busy"),
+        |_| panic!("busy"),
+        |_, _| panic!("must not elevate"),
+    );
+    assert!(devices.is_empty());
+}
+
+#[test]
+fn privileged_probe_does_not_create_a_local_write_handle() {
+    let candidate = card();
+    for bad in ["", "permission denied", "/dev/mmcblk1", &"z".repeat(64)] {
+        assert!(authorized_device(candidate.clone(), bad.into()).is_err());
+    }
+    let key = fingerprint(&candidate).unwrap();
+    let device = authorized_device(candidate.clone(), key.clone()).unwrap();
+    assert_eq!(device.authorized_identity(), Some(key.as_str()));
+    assert!(device.card.is_none());
+    assert_eq!(device.path, candidate.device_path());
+    for alter in [
+        |c: &mut Card| c.seq += 1,
+        |c: &mut Card| c.serial.push('2'),
+        |c: &mut Card| c.children[0].signature.clear(),
+        |c: &mut Card| c.children[0].len += 1,
+        |c: &mut Card| c.mounts = mounted(DESKTOP, &[]).unwrap(),
+    ] {
+        let mut changed = candidate.clone();
+        alter(&mut changed);
+        assert_ne!(fingerprint(&changed).unwrap(), key);
+    }
+}
+
+#[test]
 fn authorization_is_bound_to_the_media_and_mount_snapshot() {
     let mut original = card();
     original.mounts = mounted(DESKTOP, &[]).unwrap();
