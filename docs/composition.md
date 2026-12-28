@@ -88,5 +88,29 @@ checksums through a trusted channel if distribution authenticity matters.
 ## Non-goals
 
 No partition resizing, filesystem creation, kernel/initfs/userland rebuild,
-overlay whiteouts/deletions, package management, remote deployment, OTA or
+package management, remote deployment, OTA or
 graphical desktop frontend.
+
+
+## Guest file removal
+
+An optional `.raven-overlay.toml` at the overlay root declares version 1 removals:
+
+```toml
+version = 1
+
+[remove]
+files = ["/etc/obsolete.conf", "/usr/local/bin/old-app"]
+directories = ["/usr/local/share/old-app"]
+```
+
+Removals in a layer apply before that layer's additions; later overlays can still
+replace paths. The manifest is never copied into the guest. The same UFS unlink
+and rmdir operations are used for reversible interactive deletions in the TUI
+filesystem popup and can be exported as a standalone final overlay directory.
+CLI `preview` and `compose` accept repeated `--delete /guest/path` arguments and
+use the same planner. Deletion-only compositions are valid and record versioned
+counts, source digest and per-path provenance in the developer manifest. This
+removes filesystem entries; it is not sanitisation. Flashing a smaller image
+also does not erase bytes beyond the image region, and whole-media erase remains
+a separate future operation.

@@ -12,7 +12,10 @@ use raven_flash_core::{
     DeployRequest, DeployResult, Device, PipelineProgress, Stage, confirm_destination,
 };
 use raven_image::{ImageInfo, OpenedImage, open_image};
-use raven_overlay::Plan;
+use raven_overlay::{
+    ChangeKind, EntryKind, OVERLAY_MANIFEST_FILENAME, OverlayManifest, Plan, RemoveSpec,
+    serialize_overlay_manifest,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,6 +105,53 @@ pub struct Draft {
     pub plan_error: Option<String>,
 }
 
+/// Filter tab in the filesystem changes popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeFilter {
+    /// All changes.
+    All,
+    /// Added entries.
+    Added,
+    /// Replaced entries.
+    Modified,
+    /// Deleted entries.
+    Deleted,
+    /// Conflicts and invalid entries.
+    Conflicts,
+}
+
+impl ChangeFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Added,
+            Self::Added => Self::Modified,
+            Self::Modified => Self::Deleted,
+            Self::Deleted => Self::Conflicts,
+            Self::Conflicts => Self::All,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::All => Self::Conflicts,
+            Self::Added => Self::All,
+            Self::Modified => Self::Added,
+            Self::Deleted => Self::Modified,
+            Self::Conflicts => Self::Deleted,
+        }
+    }
+
+    fn matches(self, kind: ChangeKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Added => kind == ChangeKind::Added,
+            Self::Modified => kind == ChangeKind::Replaced,
+            Self::Deleted => kind == ChangeKind::Deleted,
+            Self::Conflicts => matches!(kind, ChangeKind::Conflicting | ChangeKind::Invalid),
+        }
+    }
+}
+
 /// Browser selection purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserPurpose {
@@ -111,6 +161,8 @@ pub enum BrowserPurpose {
     Overlay,
     /// Choose an output image path.
     Output,
+    /// Choose a new standalone removal-overlay directory.
+    Export,
 }
 
 /// Browser row kind.
@@ -150,6 +202,16 @@ pub struct PlanRequest {
     pub overlays: Vec<PathBuf>,
     /// Final interactive deletion intents for this planning pass.
     pub deletions: Vec<String>,
+}
+
+/// One-shot Flash activation bound to the displayed image and device.
+#[derive(Clone, Debug)]
+pub struct FlashIntent {
+    pub generation: u64,
+    pub device: Device,
+    pub image_path: PathBuf,
+    pub image_sha256: String,
+    pub image_size: u64,
 }
 
 /// One browser row.
@@ -315,6 +377,20 @@ pub enum Modal {
         /// Scroll offset.
         scroll: usize,
     },
+    /// Effective image filesystem browser with reversible deletions.
+    Filesystem {
+        /// Highlighted entry.
+        selected: usize,
+        /// Scroll offset.
+        scroll: usize,
+    },
+    /// Unified diff or bounded binary inspection for one change.
+    ChangeInspect {
+        /// Guest path being inspected.
+        path: String,
+        /// Scroll offset.
+        scroll: usize,
+    },
     /// Exact device-path confirmation bound to the selected snapshot.
     ConfirmDevice {
         /// Explicitly selected device snapshot.
@@ -436,6 +512,20 @@ pub struct App {
     plan_loading: Option<PlanRequest>,
     /// Staged Customise edits.
     pub draft: Draft,
+    /// Source digest to which staged deletions are bound.
+    pub deletion_source: Option<String>,
+    /// Presentation generation for destructive activation binding.
+    state_generation: u64,
+    /// One-shot activation captured from the visible enabled Flash control.
+    pending_flash_intent: Option<FlashIntent>,
+    /// Active filter in the changes popup.
+    pub preview_filter: ChangeFilter,
+    /// Search text in the changes popup.
+    pub preview_search: String,
+    /// Whether the changes popup is editing its search field.
+    pub preview_search_editing: bool,
+    /// Whether a nested inspection should return to the filesystem popup.
+    pub inspect_from_filesystem: bool,
     /// Per-user browser history and recent images.
     pub history: HistoryStore,
     /// Eligible devices from the last discovery.
@@ -556,6 +646,13 @@ impl App {
             plan_request: None,
             plan_loading: None,
             draft: Draft::default(),
+            deletion_source: None,
+            state_generation: 0,
+            pending_flash_intent: None,
+            preview_filter: ChangeFilter::All,
+            preview_search: String::new(),
+            preview_search_editing: false,
+            inspect_from_filesystem: false,
             history: HistoryStore::from_default(),
             devices: Vec::new(),
             device_highlight: 0,
@@ -718,6 +815,8 @@ impl App {
 
     /// Keep a user's selection only if the entire snapshot still matches uniquely.
     pub fn set_devices(&mut self, devices: Vec<Device>, note: Option<String>) {
+        self.state_generation = self.state_generation.wrapping_add(1);
+        self.pending_flash_intent = None;
         let retained = self.selected_device.as_ref().and_then(|old| {
             let mut matches = devices
                 .iter()
@@ -852,6 +951,16 @@ impl App {
     }
 
     fn set_image(&mut self, opened: OpenedImage) {
+        self.state_generation = self.state_generation.wrapping_add(1);
+        self.pending_flash_intent = None;
+        let previous_digest = self
+            .loaded_image
+            .as_ref()
+            .map(|image| image.info.sha256.clone());
+        if previous_digest.as_deref() != Some(opened.info.sha256.as_str()) {
+            self.draft.deletions.clear();
+            self.deletion_source = None;
+        }
         self.draft.output = default_output_for(&opened.info.path);
         self.notice = Some(format!("Selected image {}", opened.info.path.display()));
         self.history.remember_image(&opened.info.path);
@@ -948,6 +1057,161 @@ impl App {
         }
     }
 
+    /// Stage one final guest deletion, bound to the loaded source digest.
+    pub fn stage_deletion(&mut self, path: &str) -> bool {
+        if path == "/" || !path.starts_with('/') || path.contains('\0') {
+            self.notice = Some("The filesystem root or unsafe path cannot be deleted.".into());
+            return false;
+        }
+        let Some(digest) = self.image_info().map(|info| info.sha256.clone()) else {
+            self.notice = Some("Select a verified source image before editing.".into());
+            return false;
+        };
+        if self
+            .deletion_source
+            .as_ref()
+            .is_some_and(|source| source != &digest)
+        {
+            self.draft.deletions.clear();
+        }
+        self.deletion_source = Some(digest);
+        if !self.draft.deletions.iter().any(|entry| entry == path) {
+            self.draft.deletions.push(path.to_owned());
+            self.notice = Some(format!("Staged deletion of {path}"));
+        }
+        self.recompute_plan();
+        true
+    }
+
+    /// Undo the most recently staged deletion group.
+    pub fn undo_deletion(&mut self) -> bool {
+        let Some(path) = self.draft.deletions.pop() else {
+            return false;
+        };
+        if self.draft.deletions.is_empty() {
+            self.deletion_source = None;
+        }
+        self.notice = Some(format!("Restored {path}"));
+        self.recompute_plan();
+        true
+    }
+
+    /// Filtered plan changes for the changes popup.
+    pub fn filtered_preview_changes(&self) -> Vec<&raven_overlay::Change> {
+        let Some(plan) = &self.draft.plan else {
+            return Vec::new();
+        };
+        let needle = self.preview_search.to_lowercase();
+        plan.changes
+            .iter()
+            .filter(|change| self.preview_filter.matches(change.kind))
+            .filter(|change| needle.is_empty() || change.path.to_lowercase().contains(&needle))
+            .collect()
+    }
+
+    /// Open the read-only effective image filesystem editor.
+    pub fn open_filesystem(&mut self) {
+        self.modal = Some(Modal::Filesystem {
+            selected: 0,
+            scroll: 0,
+        });
+    }
+
+    /// Open the searchable filtered changes popup.
+    pub fn open_changes(&mut self) {
+        if self.draft.plan.is_none() {
+            self.notice = Some("Stage an overlay or deletion first.".into());
+            return;
+        }
+        self.modal = None;
+        self.screen = Screen::Preview;
+        self.preview_selected = 0;
+        self.preview_scroll = 0;
+        self.preview_search.clear();
+        self.preview_search_editing = false;
+        self.notice = None;
+    }
+
+    /// Export staged removals as a deterministic standalone overlay manifest.
+    pub fn export_removals(&mut self, destination: &Path) -> Result<PathBuf, String> {
+        if self.draft.deletions.is_empty() {
+            return Err("no staged removals to export".into());
+        }
+        let plan = self
+            .draft
+            .plan
+            .as_ref()
+            .ok_or_else(|| "no valid plan available for staged removals".to_string())?;
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        for path in &self.draft.deletions {
+            let entry = plan
+                .changes
+                .iter()
+                .find(|change| change.path == *path)
+                .map(|change| change.entry)
+                .or_else(|| {
+                    plan.changes
+                        .iter()
+                        .find(|change| change.path == *path)
+                        .and_then(|change| change.before.as_ref().map(|before| before.kind))
+                });
+            if entry == Some(EntryKind::Directory) {
+                directories.push(path.clone());
+            } else {
+                files.push(path.clone());
+            }
+        }
+        let manifest = OverlayManifest {
+            version: 1,
+            remove: RemoveSpec { files, directories },
+        };
+        let text = serialize_overlay_manifest(&manifest).map_err(|error| error.to_string())?;
+        match fs::symlink_metadata(destination) {
+            Ok(_) => {
+                return Err(format!(
+                    "export destination already exists: {}",
+                    destination.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect export destination: {error}")),
+        }
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            return Err(format!(
+                "export parent directory does not exist: {}",
+                parent.display()
+            ));
+        }
+        fs::create_dir(destination).map_err(|error| format!("create export directory: {error}"))?;
+        let manifest_path = destination.join(OVERLAY_MANIFEST_FILENAME);
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o644)
+                .open(&manifest_path)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&manifest_path);
+            let _ = fs::remove_dir(destination);
+            return Err(format!("write export manifest: {error}"));
+        }
+        self.notice = Some(format!(
+            "Removed overlay exported to {}. Add it last in priority order.",
+            destination.display()
+        ));
+        Ok(manifest_path)
+    }
+
     fn recompute_plan(&mut self) {
         self.draft_generation = self.draft_generation.wrapping_add(1);
         self.draft.plan = None;
@@ -1012,7 +1276,7 @@ impl App {
         let slot = match purpose {
             BrowserPurpose::Image => DirectorySlot::Image,
             BrowserPurpose::Overlay => DirectorySlot::Overlay,
-            BrowserPurpose::Output => DirectorySlot::Output,
+            BrowserPurpose::Output | BrowserPurpose::Export => DirectorySlot::Output,
         };
         let remembered = self
             .history
@@ -1034,7 +1298,7 @@ impl App {
                 .filter(|path| path.is_dir())
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("/")),
-            BrowserPurpose::Output => self
+            BrowserPurpose::Output | BrowserPurpose::Export => self
                 .draft
                 .output
                 .as_ref()
@@ -1083,7 +1347,7 @@ impl App {
         let slot = match purpose {
             BrowserPurpose::Image => DirectorySlot::Image,
             BrowserPurpose::Overlay => DirectorySlot::Overlay,
-            BrowserPurpose::Output => DirectorySlot::Output,
+            BrowserPurpose::Output | BrowserPurpose::Export => DirectorySlot::Output,
         };
         self.history.set_directory(slot, path);
     }
@@ -1173,6 +1437,11 @@ impl App {
                         ));
                         self.close_browser();
                     }
+                    BrowserPurpose::Export => {
+                        if let Some(browser) = self.browser.as_mut() {
+                            browser.error = Some("export requires a new directory path (p)".into());
+                        }
+                    }
                 }
             }
         }
@@ -1205,6 +1474,18 @@ impl App {
         let purpose = browser.purpose;
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
+            Err(_error) if purpose == BrowserPurpose::Export => {
+                browser.path_input = None;
+                let destination = path.clone();
+                if let Some(parent) = destination.parent() {
+                    self.remember_browser_directory(parent);
+                }
+                self.close_browser();
+                if let Err(error) = self.export_removals(&destination) {
+                    self.notice = Some(error);
+                }
+                return;
+            }
             Err(_error) if purpose == BrowserPurpose::Output => {
                 browser.path_input = None;
                 self.draft.output = Some(path.clone());
@@ -1251,6 +1532,9 @@ impl App {
                 } else {
                     browser.error = Some("path is not a directory".into());
                 }
+            }
+            BrowserPurpose::Export => {
+                browser.error = Some("export destination must not exist".into());
             }
             BrowserPurpose::Output => {
                 if metadata.is_dir() {
@@ -1468,6 +1752,8 @@ impl App {
                 let Some(device) = self.devices.get(self.device_highlight).cloned() else {
                     return;
                 };
+                self.state_generation = self.state_generation.wrapping_add(1);
+                self.pending_flash_intent = None;
                 self.selected_device = Some(device.clone());
                 self.notice = Some(format!(
                     "Selected {} ({}). Choose Flash to confirm.",
@@ -1512,10 +1798,7 @@ impl App {
             }
             ControlId::Preview => {
                 if self.action_enabled(ActionId::Preview) && self.draft.plan.is_some() {
-                    self.preview_selected = 0;
-                    self.preview_scroll = 0;
-                    self.screen = Screen::Preview;
-                    self.notice = None;
+                    self.open_changes();
                 }
             }
             ControlId::Output => self.open_browser(BrowserPurpose::Output),
@@ -1547,6 +1830,7 @@ impl App {
     }
 
     pub(super) fn card_session_failed(&mut self, reason: String) {
+        self.pending_flash_intent = None;
         self.set_devices(
             Vec::new(),
             Some("Press r to refresh before selecting a card.".into()),
@@ -1584,7 +1868,22 @@ impl App {
             self.notice = Some("selected destination changed; select it again".into());
             return;
         };
+        let Some(info) = self.image_info().cloned() else {
+            self.notice = Some("open a verified image first".into());
+            return;
+        };
+        if !(info.verification.deployable() && self.pending_flash_intent.is_none()) {
+            self.notice = Some("image is not deployable".into());
+            return;
+        }
         self.selected_device = Some(device.clone());
+        self.pending_flash_intent = Some(FlashIntent {
+            generation: self.state_generation,
+            device: device.clone(),
+            image_path: info.path.clone(),
+            image_sha256: info.sha256.clone(),
+            image_size: info.size,
+        });
         self.modal = Some(Modal::ConfirmDevice {
             device: Box::new(device),
             input: String::new(),
@@ -1622,6 +1921,7 @@ impl App {
         let input = input.clone();
         if input.is_empty() {
             // Plain Enter cancels without changing anything.
+            self.pending_flash_intent = None;
             self.modal = None;
             self.notice = Some("Cancelled; nothing was written.".into());
             return;
@@ -1633,24 +1933,40 @@ impl App {
             self.set_confirm_error("selected card disappeared".into());
             return;
         };
+        let Some(intent) = self.pending_flash_intent.clone() else {
+            self.set_confirm_error("activation expired; cancel and press Flash again".into());
+            return;
+        };
+        let image_still_matches = self.image_info().is_some_and(|info| {
+            info.path == intent.image_path
+                && info.sha256 == intent.image_sha256
+                && info.size == intent.image_size
+                && info.verification.deployable()
+        });
+        if intent.generation != self.state_generation
+            || !intent.device.same_snapshot(&current)
+            || !image_still_matches
+        {
+            self.pending_flash_intent = None;
+            self.set_confirm_error(
+                "displayed image or destination changed; activation invalidated".into(),
+            );
+            return;
+        }
         let typed = format!("{input}\n");
         match confirm_destination(&typed, &self.devices) {
             Ok(Some(device))
                 if device.path == expected.path && expected.same_snapshot(&current) =>
             {
-                let image = self.image_info().map(|info| info.path.clone());
-                let Some(image) = image else {
-                    self.set_confirm_error("no base image selected".into());
-                    return;
-                };
                 let request = DeployRequest {
-                    image,
+                    image: intent.image_path.clone(),
                     overlays: Vec::new(),
                     deletions: Vec::new(),
                     output: None,
                     flash: true,
                     device: Some(current),
                 };
+                self.pending_flash_intent = None;
                 self.modal = None;
                 self.begin_deploy(request);
             }
@@ -2429,12 +2745,140 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::MediaInfo { tab, scroll }),
             },
+            Some(Modal::Filesystem {
+                mut selected,
+                mut scroll,
+            }) => {
+                let change_count = self
+                    .draft
+                    .plan
+                    .as_ref()
+                    .map_or(0, |plan| plan.changes.len());
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('f') => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if change_count > 0 {
+                            selected = (selected + 1).min(change_count - 1);
+                        }
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::Home => {
+                        selected = 0;
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::End => {
+                        selected = change_count.saturating_sub(1);
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::PageUp => {
+                        selected = selected.saturating_sub(10);
+                        scroll = scroll.saturating_sub(10);
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::PageDown => {
+                        if change_count > 0 {
+                            selected = (selected + 10).min(change_count - 1);
+                        }
+                        scroll = scroll.saturating_add(10);
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::Delete => {
+                        let path = self
+                            .draft
+                            .plan
+                            .as_ref()
+                            .and_then(|plan| plan.changes.get(selected))
+                            .map(|change| change.path.clone());
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                        if let Some(path) = path {
+                            self.stage_deletion(&path);
+                        }
+                        let count = self
+                            .draft
+                            .plan
+                            .as_ref()
+                            .map_or(0, |plan| plan.changes.len());
+                        selected = selected.min(count.saturating_sub(1));
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::Char('u') => {
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                        self.undo_deletion();
+                        let count = self
+                            .draft
+                            .plan
+                            .as_ref()
+                            .map_or(0, |plan| plan.changes.len());
+                        selected = selected.min(count.saturating_sub(1));
+                        self.modal = Some(Modal::Filesystem { selected, scroll });
+                    }
+                    KeyCode::Char('d') => {
+                        self.modal = None;
+                        self.open_changes();
+                    }
+                    KeyCode::Char('e') => {
+                        self.modal = None;
+                        self.open_browser(BrowserPurpose::Export);
+                    }
+                    KeyCode::Enter => {
+                        let path = self
+                            .draft
+                            .plan
+                            .as_ref()
+                            .and_then(|plan| plan.changes.get(selected))
+                            .map(|change| change.path.clone());
+                        self.inspect_from_filesystem = true;
+                        if let Some(path) = path {
+                            self.modal = Some(Modal::ChangeInspect { path, scroll: 0 });
+                        } else {
+                            self.modal = Some(Modal::Filesystem { selected, scroll });
+                        }
+                    }
+                    _ => self.modal = Some(Modal::Filesystem { selected, scroll }),
+                }
+            }
+            Some(Modal::ChangeInspect { path, mut scroll }) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                    if self.inspect_from_filesystem {
+                        self.inspect_from_filesystem = false;
+                        self.modal = Some(Modal::Filesystem {
+                            selected: 0,
+                            scroll: 0,
+                        });
+                    } else {
+                        self.modal = None;
+                        self.screen = Screen::Preview;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::ChangeInspect { path, scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1).min(2000);
+                    self.modal = Some(Modal::ChangeInspect { path, scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(15);
+                    self.modal = Some(Modal::ChangeInspect { path, scroll });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(15).min(2000);
+                    self.modal = Some(Modal::ChangeInspect { path, scroll });
+                }
+                _ => self.modal = Some(Modal::ChangeInspect { path, scroll }),
+            },
             Some(Modal::ConfirmDevice {
                 device,
                 mut input,
                 error,
             }) => match key.code {
                 KeyCode::Esc => {
+                    self.pending_flash_intent = None;
                     self.notice = Some("Cancelled; nothing was written.".into());
                 }
                 KeyCode::Enter => {
@@ -2515,6 +2959,8 @@ impl App {
             KeyCode::Char('v') => {
                 self.modal = Some(Modal::Diagnostics { scroll: 0 });
             }
+            KeyCode::Char('d') if self.tab == Tab::Customise => self.open_changes(),
+            KeyCode::Char('f') if self.tab == Tab::Customise => self.open_filesystem(),
             KeyCode::Char('i') => {
                 if self.tab == Tab::Flash && self.focus() == ControlId::DeviceList {
                     self.modal = Some(Modal::MediaInfo {
@@ -2709,14 +3155,47 @@ impl App {
     }
 
     fn handle_preview_key(&mut self, key: KeyEvent) {
-        let change_count = self
-            .draft
-            .plan
-            .as_ref()
-            .map_or(0, |plan| plan.changes.len());
+        if self.preview_search_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.preview_search_editing = false;
+                }
+                KeyCode::Backspace => {
+                    self.preview_search.pop();
+                    self.preview_selected = 0;
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.preview_search.clear();
+                    self.preview_selected = 0;
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.preview_search.push(ch);
+                    self.preview_selected = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+        let change_count = self.filtered_preview_changes().len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.screen = Screen::Main;
+            }
+            KeyCode::Left => {
+                self.preview_filter = self.preview_filter.previous();
+                self.preview_selected = 0;
+                self.preview_scroll = 0;
+            }
+            KeyCode::Right => {
+                self.preview_filter = self.preview_filter.next();
+                self.preview_selected = 0;
+                self.preview_scroll = 0;
+            }
+            KeyCode::Char('/') => {
+                self.preview_search_editing = true;
             }
             KeyCode::Char('v') => {
                 self.modal = Some(Modal::Diagnostics { scroll: 0 });
@@ -2740,6 +3219,16 @@ impl App {
                     (self.preview_selected + 10).min(change_count.saturating_sub(1));
             }
             KeyCode::PageDown => {}
+            KeyCode::Enter => {
+                let path = self
+                    .filtered_preview_changes()
+                    .get(self.preview_selected)
+                    .map(|change| change.path.clone());
+                if let Some(path) = path {
+                    self.inspect_from_filesystem = false;
+                    self.modal = Some(Modal::ChangeInspect { path, scroll: 0 });
+                }
+            }
             _ => {}
         }
     }

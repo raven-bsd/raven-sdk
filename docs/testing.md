@@ -92,3 +92,11 @@ image contains Raspberry Pi firmware and `kernel8.img`; it is not a QEMU `virt`
 boot image. No QEMU runtime-test runner or QEMU-image artifact is part of the
 SDK today. See
 [application workflow rules](application-workflow.md#runtime-testing-before-imaging).
+
+
+The redesigned UI tests cover Glamour tabs, browser history and sanitization,
+async image verification with stale-generation rejection, asynchronous overlay
+planning, verified save selection, result-screen safe-removal rules, media
+inspector tabs, deletion staging/undo/export, unified text/binary change
+inspection, and delayed-sync transfer progress. All such tests use synthetic
+media, fixtures and private PTYs only.

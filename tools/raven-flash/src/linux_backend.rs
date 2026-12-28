@@ -151,23 +151,12 @@ impl FrontendBackend for LinuxBackend {
 
 /// Deterministic backend used by tests; it never inspects host devices.
 #[cfg(test)]
+#[derive(Default)]
 pub(crate) struct SimulatedFrontendBackend {
     pub(crate) devices: Vec<Device>,
     pub(crate) note: Option<String>,
     pub(crate) reconcile_calls: usize,
     pub(crate) session_calls: usize,
-}
-
-#[cfg(test)]
-impl Default for SimulatedFrontendBackend {
-    fn default() -> Self {
-        Self {
-            devices: Vec::new(),
-            note: None,
-            reconcile_calls: 0,
-            session_calls: 0,
-        }
-    }
 }
 
 #[cfg(test)]

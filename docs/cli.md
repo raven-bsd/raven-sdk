@@ -11,8 +11,8 @@ raven-flash IMAGE [--overlay DIRECTORY ...]
 raven-flash list [--verbose]
 raven-flash verify IMAGE [--verbose]
 raven-flash inspect IMAGE [--verbose]
-raven-flash preview IMAGE --overlay DIRECTORY [--overlay DIRECTORY ...]
-raven-flash compose IMAGE --overlay DIRECTORY [--overlay DIRECTORY ...] --output OUTPUT
+raven-flash preview IMAGE [--overlay DIRECTORY ...] [--delete GUEST_PATH ...]
+raven-flash compose IMAGE [--overlay DIRECTORY ...] [--delete GUEST_PATH ...] --output OUTPUT
 ```
 
 ## Commands
@@ -54,7 +54,7 @@ read-only UFS filesystem check. Missing sidecars are reported as structural
 success with an unverified warning; malformed or mismatching sidecars fail with
 exit 3. Sidecars are unsigned consistency records, not authenticated provenance.
 
-### `raven-flash preview IMAGE --overlay DIR [--overlay DIR ...]`
+### `raven-flash preview IMAGE [--overlay DIR ...] [--delete PATH ...]`
 
 Scans the overlay directories without writing and prints every target path with
 its classification:
@@ -78,7 +78,8 @@ architecture, warnings and missing dynamic libraries. Exit codes:
 
 ### `raven-flash compose IMAGE --overlay DIR [...] --output OUTPUT`
 
-Creates a customised image without flashing. Repeated `--overlay` arguments
+Creates a customised image without flashing. `--delete /absolute/guest/path`
+stages final guest removals, including deletion-only compositions. Repeated `--overlay` arguments
 are applied in order. The base image is never modified. The output and its
 sidecars are created only after copy, UFS mutation, fsck, read-back verification
 and GPT/FAT immutability checks succeed, then published atomically:
@@ -111,19 +112,20 @@ in the current directory or its `examples/` folder. Press **Enter** on
 file, choose **Open image (original or customised)**.
 
 After **Save customised image**, the dialog shows the saved filename and full
-location. Press **Enter** to use the verified copy without reapplying overlays.
+location. The verified copy is selected automatically on the Flash tab without
+reapplying overlays and without starting a write.
 **Esc** keeps the original editing session; **s** on the dashboard reopens the
 last saved copy in this session. Use Up/Down to scroll long results.
 
 On later launches, the image browser marks SDK copies with `[Custom]` based
 on their manifest. Opening the file verifies its contents and sidecars. For
 **Flash as-is**, select the destination with Enter. Focus moves to **Flash saved
-image**. Press Enter to review and type the exact device path once. After
+image**. The current helper confirmation requires typing the exact device path once; single-action cutover remains blocked pending the documented independent consent review. After
 verification, Enter or Esc closes the result. Opening another image preserves
 an explicit selection only when the entire card inventory still matches.
 
-- `Tab` / `Shift-Tab` — move focus between Image, Overlays, Output, Destinations
-  and Actions.
+- `Tab` / `Shift-Tab` — move focus between visible controls on the active tab.
+- `Left` / `Right` — switch between Flash and Customise tabs outside editors.
 - `Arrow keys` — navigate sections, actions, browser entries and preview rows.
 - `Enter` — open/activate; on Destinations it selects one card explicitly (no
   default selection exists).

@@ -140,6 +140,8 @@ raven-flash list
 The TUI uses the same presentation language as RavenBSD `rtop` and Raven
 Setup: palette from `raven-theme`, `ratatui-glamour` rounded gradient panels,
 powerline title segments, gradient section rules, meters and Yes/No buttons.
+The interactive TUI has two Glamour tabs: **Flash** for choosing a verified image and one explicit destination, and **Customise** for ordered overlays, reversible guest deletions, output naming and saving a newly verified copy. Browsers and inspectors are contextual popups. Destination inventory updates automatically; there is no manual refresh button. A saved copy is selected on Flash without replaying its overlays. Current physical confirmation still requires the exact device path in the privileged helper; replacing that gate with single-action consent remains blocked by the documented safety review.
+
 See [docs/cli.md](docs/cli.md), [docs/overlays.md](docs/overlays.md),
 [docs/composition.md](docs/composition.md),
 [docs/device-safety.md](docs/device-safety.md) and

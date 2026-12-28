@@ -6,10 +6,13 @@
 
 pub mod app;
 pub mod browser;
+pub mod changes;
 pub mod chrome;
 pub mod customise;
+pub mod filesystem;
 pub mod flash_tab;
 pub mod history;
+pub mod inspect_change;
 pub mod progress;
 pub mod render;
 pub mod result;
@@ -52,7 +55,7 @@ pub struct Options {
 
 enum WorkerMessage {
     Progress(PipelineProgress),
-    Done(Result<DeployResult, String>),
+    Done(Box<Result<DeployResult, String>>),
 }
 
 struct Worker {
@@ -138,7 +141,7 @@ fn spawn_worker(
             run_deploy(&request, &thread_cancel, &mut report)
         }
         .map_err(|error| format!("{error:#}"));
-        let _ = sender.send(WorkerMessage::Done(result));
+        let _ = sender.send(WorkerMessage::Done(Box::new(result)));
     });
     Worker {
         receiver,
@@ -393,7 +396,7 @@ pub(crate) fn run_loop_with_backend(
                             if let Some(finished) = worker.take() {
                                 finish_worker(finished, modes)?;
                             }
-                            app.finish_deploy(result);
+                            app.finish_deploy(*result);
                             dirty = true;
                             break;
                         }

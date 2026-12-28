@@ -17,7 +17,6 @@ use ratatui_glamour::{
     color::{blend_1d, indexed_to_rgb, sample_gradient},
     surface::{centered_rect, render_classic_tabs_row, render_gradient_rounded_panel},
 };
-use raven_overlay::ChangeKind;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, MediaTab, Modal, Screen, YesNo};
@@ -52,8 +51,11 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     if body.width < 18 || body.height < 3 {
         return;
     }
-    let show_tabs = matches!(app.screen, Screen::Main | Screen::Browser);
-    let show_action = matches!(app.screen, Screen::Main | Screen::Browser | Screen::Result);
+    let show_tabs = matches!(app.screen, Screen::Main | Screen::Browser | Screen::Preview);
+    let show_action = matches!(
+        app.screen,
+        Screen::Main | Screen::Browser | Screen::Result | Screen::Preview
+    );
     let layout = chrome::WindowLayout::new(canvas, body, show_tabs, show_action);
     if let Some(tabs) = layout.tabs {
         chrome::render_tab_strip(buf, tabs, app);
@@ -73,7 +75,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Screen::Browser => {
             " Enter open/select  ← parent  ~ home  p path  Esc cancel  F1 help ".to_owned()
         }
-        Screen::Preview => " ↑↓ browse  Esc back  F1 help  v diagnostics ".to_owned(),
+        Screen::Preview => " ←→ filter  ↑↓ select  Enter inspect  / search  Esc close ".to_owned(),
         Screen::Progress => {
             let cancellable = app.progress.as_ref().is_some_and(|progress| {
                 matches!(
@@ -119,7 +121,10 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             render_main(buf, body, action, app);
             super::browser::render_popup(buf, canvas, app);
         }
-        Screen::Preview => render_preview(buf, body, app),
+        Screen::Preview => {
+            render_main(buf, body, action, app);
+            super::changes::render_popup(buf, canvas, app);
+        }
         Screen::Progress => super::progress::render(buf, body, app),
         Screen::Result => super::result::render(buf, body, action, app),
     }
@@ -133,196 +138,6 @@ fn render_main(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
         super::app::Tab::Flash => super::flash_tab::render(buf, body, action, app),
         super::app::Tab::Customise => super::customise::render(buf, body, action, app),
     }
-}
-
-fn render_preview(buf: &mut Buffer, body: Rect, app: &App) {
-    let theme = app.theme;
-    let Some(plan) = app.draft.plan.as_ref() else {
-        draw_plain_lines(
-            buf,
-            inset(body),
-            &[(
-                app.draft
-                    .plan_error
-                    .clone()
-                    .unwrap_or_else(|| "No overlay plan available".into()),
-                Style::new().fg(theme.warning[1]),
-            )],
-            0,
-        );
-        return;
-    };
-    let header = Rect {
-        height: 1.min(body.height),
-        ..body
-    };
-    section_rule(
-        buf,
-        header,
-        app,
-        "Changes",
-        &format!(
-            "{} added · {} replaced · {} unchanged · {} conflicting · {} invalid",
-            plan.count(ChangeKind::Added),
-            plan.count(ChangeKind::Replaced),
-            plan.count(ChangeKind::Unchanged),
-            plan.count(ChangeKind::Conflicting),
-            plan.count(ChangeKind::Invalid)
-        ),
-    );
-    let summary_height = 4.min(body.height.saturating_sub(header.height + 1));
-    let list_area = Rect {
-        y: body.y + header.height,
-        height: body.height.saturating_sub(header.height + summary_height),
-        ..body
-    };
-    let list = inset(list_area);
-    let visible = usize::from(list.height).max(1);
-    let start = if app.preview_selected >= visible {
-        app.preview_selected + 1 - visible
-    } else {
-        0
-    };
-    for (y, (index, change)) in
-        (list.y..).zip(plan.changes.iter().enumerate().skip(start).take(visible))
-    {
-        let selected = index == app.preview_selected;
-        let style = if selected {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else {
-            Style::new().fg(theme.fg)
-        };
-        fill_row(buf, list, y, style);
-        let marker_style = if selected {
-            style
-        } else {
-            Style::new().fg(change_color(change.kind, app.theme))
-        };
-        put(
-            buf,
-            list.x,
-            y,
-            1,
-            &change.kind.marker().to_string(),
-            marker_style,
-        );
-        let size = match change.entry {
-            raven_overlay::EntryKind::Directory => "-".to_owned(),
-            _ => compact_size(change.size),
-        };
-        let mut line = format!(
-            " {:<42} {:>10}  {:<12}",
-            change.path,
-            size,
-            change.kind.label()
-        );
-        if let Some(reason) = &change.reason {
-            line.push_str(&format!("  {reason}"));
-        } else if let Some(note) = &change.note {
-            line.push_str(&format!("  ({note})"));
-        }
-        put(
-            buf,
-            list.x + 1,
-            y,
-            list.width.saturating_sub(1),
-            &line,
-            style,
-        );
-    }
-    let summary_y = body.y + body.height.saturating_sub(summary_height) + 1;
-    let mut lines = Vec::new();
-    if let Some(selected) = plan.changes.get(app.preview_selected) {
-        let detail = selected
-            .reason
-            .clone()
-            .or_else(|| selected.note.clone())
-            .unwrap_or_else(|| match selected.kind {
-                ChangeKind::Added => "new entry".into(),
-                ChangeKind::Replaced => "replaces existing entry".into(),
-                ChangeKind::Deleted => "removed from the new image".into(),
-                ChangeKind::Unchanged => "already identical in base image".into(),
-                ChangeKind::Conflicting => "conflict blocks composition".into(),
-                ChangeKind::Invalid => "invalid entry blocks composition".into(),
-            });
-        lines.push((
-            format!(
-                "Selected: {} ({}) — {detail}",
-                selected.path,
-                selected.kind.label()
-            ),
-            Style::new().fg(theme.fg),
-        ));
-    }
-    let space_color = if plan.space.sufficient {
-        theme.success[1]
-    } else {
-        theme.error[1]
-    };
-    lines.push((
-        format!(
-            "Capacity {}  ·  available {}  ·  additional required {}  ·  {}",
-            compact_size(plan.space.capacity_bytes),
-            compact_size(plan.space.available_bytes),
-            compact_size(plan.space.required_bytes),
-            if plan.space.sufficient {
-                format!(
-                    "remaining {}",
-                    compact_size(plan.space.available_bytes - plan.space.required_bytes)
-                )
-            } else {
-                format!(
-                    "INSUFFICIENT by {}",
-                    compact_size(plan.space.shortage_bytes())
-                )
-            }
-        ),
-        Style::new().fg(space_color),
-    ));
-    let warning = if let Some(arch) = plan.target_arch {
-        format!(
-            "Target ELF architecture: {arch}  ·  {} warnings  ·  {} missing libraries",
-            plan.warnings.len(),
-            plan.missing_libraries.len()
-        )
-    } else {
-        format!(
-            "Target ELF architecture unknown (validation skipped)  ·  {} warnings  ·  {} missing libraries",
-            plan.warnings.len(),
-            plan.missing_libraries.len()
-        )
-    };
-    lines.push((
-        warning,
-        Style::new().fg(if plan.has_blocking_issues() {
-            theme.error[1]
-        } else {
-            theme.muted
-        }),
-    ));
-    if let Some(missing) = plan.missing_libraries.first() {
-        lines.push((
-            format!("Missing library: {missing}"),
-            Style::new().fg(theme.warning[1]),
-        ));
-    } else if let Some(warning) = plan.warnings.first() {
-        lines.push((
-            format!("Warning: {warning}"),
-            Style::new().fg(theme.warning[1]),
-        ));
-    }
-    lines.truncate(usize::from(summary_height));
-    draw_plain_lines(
-        buf,
-        Rect {
-            x: body.x + 1,
-            y: summary_y,
-            width: body.width.saturating_sub(2),
-            height: body.bottom().saturating_sub(summary_y),
-        },
-        &lines,
-        0,
-    );
 }
 
 fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
@@ -458,6 +273,12 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
         }
         Modal::MediaInfo { tab, scroll } => {
             render_media_info_modal(buf, canvas, app, *tab, *scroll);
+        }
+        Modal::Filesystem { selected, scroll } => {
+            super::filesystem::render_modal(buf, canvas, app, *selected, *scroll);
+        }
+        Modal::ChangeInspect { path, scroll } => {
+            super::inspect_change::render_modal(buf, canvas, app, path, *scroll);
         }
         Modal::ConfirmDevice {
             device,
@@ -806,7 +627,7 @@ fn render_quit_modal(buf: &mut Buffer, canvas: Rect, app: &App, choice: YesNo) {
     );
 }
 
-fn draw_gradient_panel(buf: &mut Buffer, panel: Rect, app: &App) -> Rect {
+pub(super) fn draw_gradient_panel(buf: &mut Buffer, panel: Rect, app: &App) -> Rect {
     let fill = Style::new().bg(app.theme.overlay).fg(app.theme.modal_fg);
     if app.ascii {
         render_ascii_gradient_panel(buf, panel, fill, &app.theme.quit_frame);
@@ -816,7 +637,13 @@ fn draw_gradient_panel(buf: &mut Buffer, panel: Rect, app: &App) -> Rect {
     }
 }
 
-fn draw_gradient_headline(buf: &mut Buffer, inner: Rect, app: &App, text: &str, y_offset: u16) {
+pub(super) fn draw_gradient_headline(
+    buf: &mut Buffer,
+    inner: Rect,
+    app: &App,
+    text: &str,
+    y_offset: u16,
+) {
     draw_gradient_headline_colored(buf, inner, app, text, y_offset, app.theme.modal_fg);
 }
 
@@ -1227,16 +1054,6 @@ pub(super) fn draw_plain_lines(
             break;
         }
         put(buf, area.x, y, area.width, text, *style);
-    }
-}
-
-fn change_color(kind: ChangeKind, theme: DashboardTheme) -> Color {
-    match kind {
-        ChangeKind::Added => theme.success[1],
-        ChangeKind::Replaced => theme.warning[1],
-        ChangeKind::Deleted => theme.error[1],
-        ChangeKind::Unchanged => theme.muted,
-        ChangeKind::Conflicting | ChangeKind::Invalid => theme.error[1],
     }
 }
 

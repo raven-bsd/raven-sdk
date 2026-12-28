@@ -568,6 +568,61 @@ fn media_inspector_tabs_are_read_only_and_restore_focus() {
 }
 
 #[test]
+fn filesystem_and_changes_popups_stage_undo_filter_search_and_inspect() {
+    let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    let source = app.image_info().unwrap().path.clone();
+    let source_hash = app.image_info().unwrap().sha256.clone();
+    app.set_focus(ControlId::OverlayList);
+    app.on_key(key(KeyCode::Char('f')));
+    assert!(matches!(app.modal, Some(Modal::Filesystem { .. })));
+    for (w, h) in [(80, 24), (120, 40)] {
+        let text = render_app(&app, w, h);
+        assert!(text.contains("Image filesystem"));
+        assert!(text.contains("/usr/bin/raven-demo"));
+        assert!(text.contains("Added"));
+        assert!(text.contains("Del Delete"));
+    }
+    app.on_key(key(KeyCode::Delete));
+    complete_plan_request(&mut app);
+    assert_eq!(app.draft.deletions.len(), 1);
+    let text = render_app(&app, 100, 34);
+    assert!(text.contains("entries marked for deletion") || text.contains("1 entries"));
+    app.on_key(key(KeyCode::Char('u')));
+    complete_plan_request(&mut app);
+    assert!(app.draft.deletions.is_empty());
+    app.on_key(key(KeyCode::Char('d')));
+    assert_eq!(app.screen, Screen::Preview);
+
+    for filter in ["All", "Added", "Modified", "Deleted", "Conflicts"] {
+        let text = render_app(&app, 110, 34);
+        assert!(text.contains(filter));
+    }
+    app.on_key(key(KeyCode::Right));
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("/usr/bin/raven-demo"));
+    app.on_key(key(KeyCode::Char('/')));
+    for ch in "raven-demo".chars() {
+        app.on_key(key(KeyCode::Char(ch)));
+    }
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("Search: raven-demo"));
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.modal, Some(Modal::ChangeInspect { .. })));
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("Inspect /"));
+    assert!(text.contains("raven-demo"));
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert_eq!(app.screen, Screen::Preview);
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.image_info().unwrap().path, source);
+    assert_eq!(app.image_info().unwrap().sha256, source_hash);
+    let _ = image_dir;
+}
+
+#[test]
 fn quit_modal_matches_rtop_yes_no_buttons() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.on_key(key(KeyCode::Char('q')));
@@ -628,12 +683,16 @@ fn browser_preview_progress_and_modals_render_required_content() {
     app.set_focus(ControlId::Preview);
     app.on_key(key(KeyCode::Enter));
     let text = render_app(&app, 110, 34);
-    assert!(text.contains("Changes"));
-    assert!(text.contains("+ /usr/bin/raven-demo"));
-    assert!(text.contains("+ /etc/raven-demo.conf"));
+    assert!(text.contains("Filesystem changes"));
+    assert!(text.contains("/usr/bin/raven-demo"));
+    assert!(text.contains("/etc/raven-demo.conf"));
+    assert!(text.contains("All"));
+    assert!(text.contains("Added"));
+    assert!(text.contains("Modified"));
+    assert!(text.contains("Deleted"));
+    assert!(text.contains("Conflicts"));
     assert!(text.contains("Capacity"));
     assert!(text.contains("Target ELF architecture: aarch64"));
-    assert!(text.contains("added"));
     app.on_key(key(KeyCode::Esc));
 
     // Device confirmation modal.

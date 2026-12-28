@@ -1384,6 +1384,152 @@ fn result_records_measured_stage_durations_and_verified_bytes() {
 }
 
 #[test]
+fn staged_deletions_undo_export_and_source_scoping() {
+    let fixture = workspace(183, true);
+    let mut app = base_app();
+    let _ = app.take_discovery_request();
+    app.select_image(fixture.fixture.image.clone());
+    let source = fixture.fixture.image.clone();
+    let source_bytes = fs::read(&source).unwrap();
+    let source_sha = app.image_info().unwrap().sha256.clone();
+
+    assert!(!app.stage_deletion("/"));
+    assert!(app.stage_deletion("/etc/one.conf"));
+    complete_plan_request(&mut app);
+    assert_eq!(app.draft.deletions, vec!["/etc/one.conf"]);
+    assert!(
+        app.draft
+            .plan
+            .as_ref()
+            .unwrap()
+            .changes
+            .iter()
+            .any(|change| change.path == "/etc/one.conf"
+                && change.kind == raven_overlay::ChangeKind::Deleted)
+    );
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(app.image_info().unwrap().sha256, source_sha);
+    assert!(
+        app.actions()
+            .iter()
+            .any(|action| action.id == ActionId::Save && action.enabled)
+    );
+
+    // Deletion-only save requests carry the explicit deletion intent.
+    activate_action(&mut app, ActionId::Save);
+    let request = app.take_worker_request().unwrap();
+    assert_eq!(request.deletions, vec!["/etc/one.conf"]);
+    assert!(request.overlays.is_empty());
+    // Leave progress without running a worker.
+    app.finish_deploy(Err("cancelled".into()));
+    app.dismiss_result();
+
+    let export_parent = tempfile::tempdir().unwrap();
+    let export_dir = export_parent.path().join("removals overlay");
+    let manifest = app.export_removals(&export_dir).unwrap();
+    assert!(manifest.is_file());
+    let exported = fs::read_to_string(&manifest).unwrap();
+    assert!(exported.contains("/etc/one.conf"));
+    assert!(
+        app.export_removals(&export_dir).is_err(),
+        "collision rejected"
+    );
+    assert_eq!(app.draft.deletions.len(), 1);
+
+    // Reimporting the exported layer last produces the same deletion plan.
+    let reimport = raven_overlay::plan_image_with_deletions(
+        app.loaded_image.as_ref().unwrap(),
+        &[export_dir],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        reimport
+            .changes
+            .iter()
+            .any(|change| change.path == "/etc/one.conf"
+                && change.kind == raven_overlay::ChangeKind::Deleted)
+    );
+
+    assert!(app.undo_deletion());
+    complete_plan_request(&mut app);
+    assert!(app.draft.deletions.is_empty());
+
+    // Deletions cannot cross to a different source image.
+    let other = workspace(184, true);
+    app.stage_deletion("/etc/one.conf");
+    complete_plan_request(&mut app);
+    app.select_image(other.fixture.image.clone());
+    assert!(app.draft.deletions.is_empty());
+
+    let mut empty = base_app();
+    assert!(
+        empty
+            .export_removals(&export_parent.path().join("empty"))
+            .is_err()
+    );
+}
+
+#[test]
+fn flash_activation_is_fresh_single_use_and_invalidated_by_changes() {
+    let other_image = workspace(184, true).fixture.image.clone();
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    let _ = app.take_discovery_request();
+    app.select_image(workspace.fixture.image.clone());
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    app.set_focus(ControlId::Flash);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.pending_flash_intent.is_some());
+    assert!(app.take_worker_request().is_none());
+    app.confirm_authorized(card.path.clone());
+    let request = app.take_worker_request().expect("one request");
+    assert_eq!(request.device.as_ref().unwrap().path, "/dev/sdc");
+    assert!(app.pending_flash_intent.is_none());
+    assert!(app.take_worker_request().is_none());
+
+    // Same-path media replacement with changed mounts invalidates pending intent.
+    let mut swapped = base_app();
+    let _ = swapped.take_discovery_request();
+    swapped.select_image(workspace.fixture.image.clone());
+    swapped.set_devices(vec![card.clone()], None);
+    swapped.set_focus(ControlId::DeviceList);
+    press(&mut swapped, KeyCode::Enter);
+    swapped.set_focus(ControlId::Flash);
+    press(&mut swapped, KeyCode::Enter);
+    let mut changed = card.clone();
+    changed.mounted.push("/media/user/CARD".into());
+    swapped.set_devices(vec![changed], None);
+    swapped.selected_device = Some(card.clone());
+    swapped.confirm_authorized(card.path.clone());
+    assert!(swapped.take_worker_request().is_none());
+    assert!(matches!(
+        swapped.modal,
+        Some(Modal::ConfirmDevice { ref error, .. }) if error.is_some()
+    ));
+    press(&mut swapped, KeyCode::Esc);
+
+    // Image swap invalidates a pending activation.
+    let mut image_swap = base_app();
+    let _ = image_swap.take_discovery_request();
+    image_swap.select_image(workspace.fixture.image.clone());
+    image_swap.set_devices(vec![card.clone()], None);
+    image_swap.set_focus(ControlId::DeviceList);
+    press(&mut image_swap, KeyCode::Enter);
+    image_swap.set_focus(ControlId::Flash);
+    press(&mut image_swap, KeyCode::Enter);
+    image_swap.select_image(other_image);
+    image_swap.confirm_authorized(card.path);
+    assert!(image_swap.take_worker_request().is_none());
+    press(&mut image_swap, KeyCode::Esc);
+}
+
+#[test]
 fn browser_popup_uses_history_hides_sidecars_and_recovers_missing_recent() {
     use crate::tui::history::{DirectorySlot, HistoryStore};
 

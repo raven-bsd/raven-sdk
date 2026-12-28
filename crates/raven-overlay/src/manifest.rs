@@ -265,3 +265,88 @@ pub fn load_overlay_manifest(overlay_root: &Path) -> Result<Option<OverlayManife
 #[cfg(test)]
 #[path = "manifest_ut.rs"]
 mod tests;
+
+fn escape_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Serialize a deterministic version 1 manifest with sorted guest paths.
+pub fn serialize_overlay_manifest(manifest: &OverlayManifest) -> Result<String> {
+    ensure!(
+        manifest.version == OVERLAY_MANIFEST_VERSION,
+        "unsupported overlay manifest version: {}",
+        manifest.version
+    );
+    let mut files = manifest.remove.files.clone();
+    let mut directories = manifest.remove.directories.clone();
+    files.sort();
+    files.dedup();
+    directories.sort();
+    directories.dedup();
+    for path in &files {
+        validate_removal_path(path, "remove.files")?;
+    }
+    for path in &directories {
+        validate_removal_path(path, "remove.directories")?;
+    }
+    let mut out = String::from("version = 1\n\n[remove]\n");
+    if !files.is_empty() {
+        out.push_str("files = [\n");
+        for path in &files {
+            out.push_str(&format!("  \"{}\",\n", escape_toml_string(path)));
+        }
+        out.push_str("]\n");
+    }
+    if !directories.is_empty() {
+        if !files.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("directories = [\n");
+        for path in &directories {
+            out.push_str(&format!("  \"{}\",\n", escape_toml_string(path)));
+        }
+        out.push_str("]\n");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod serialize_tests {
+    use super::*;
+
+    #[test]
+    fn serializer_round_trips_escaping_sorting_and_nested_paths() {
+        let manifest = OverlayManifest {
+            version: 1,
+            remove: RemoveSpec {
+                files: vec![
+                    "/usr/local/bin/old-app".into(),
+                    "/etc/with \"quotes\" and space.conf".into(),
+                ],
+                directories: vec!["/var/db/日本語 old".into()],
+            },
+        };
+        let text = serialize_overlay_manifest(&manifest).unwrap();
+        let parsed = parse_overlay_manifest(&text).unwrap();
+        assert_eq!(
+            parsed.remove.files[0],
+            "/etc/with \"quotes\" and space.conf"
+        );
+        assert_eq!(parsed.remove.files[1], "/usr/local/bin/old-app");
+        assert_eq!(parsed.remove.directories, manifest.remove.directories);
+        let empty = serialize_overlay_manifest(&OverlayManifest::default()).unwrap();
+        assert_eq!(parse_overlay_manifest(&empty).unwrap().remove.len(), 0);
+    }
+}

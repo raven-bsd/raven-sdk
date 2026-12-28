@@ -21,7 +21,7 @@ pub use effective::{
 pub use elf::{ElfAnalysis, ElfArch, analyze_elf, is_elf, parse_arch};
 pub use manifest::{
     OVERLAY_MANIFEST_FILENAME, OVERLAY_MANIFEST_VERSION, OverlayManifest, RemoveSpec,
-    load_overlay_manifest, parse_overlay_manifest,
+    load_overlay_manifest, parse_overlay_manifest, serialize_overlay_manifest,
 };
 pub use plan::{
     Change, ChangeKind, ChangeTotals, EntryAttributes, EntryKind, Plan, SpaceEstimate,

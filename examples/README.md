@@ -43,7 +43,7 @@ raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay examples/overlay
 
 Preview the changes, set a new output path such as `demo.img`, and save the
 verified image. The original image and sidecars stay unchanged. Press Enter
-on **Use saved image**. The copy already includes the overlay. On a later
+the verified copy is selected automatically on the **Flash** tab. The copy already includes the overlay. On a later
 launch, look for `[Custom]` in the image browser. Select the SD card and
 confirm its exact device path. **Writing erases that card.** Wait for read-back
 verification before removing it. Boot the Pi and run `/usr/bin/raven-demo`.

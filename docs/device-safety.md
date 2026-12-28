@@ -28,23 +28,9 @@ when all of these checks pass:
 Refusal details are available with `raven-flash list --verbose`. No destination
 is selected by default, including when exactly one card is present.
 
-## Explicit refresh
+## Discovery and authorization
 
-On the dashboard, `r` or **Refresh and unmount SD card** prepares the selected
-card or the sole matching candidate. With several candidates, select one first.
-The browser's refresh key only reloads the directory. Refresh never opens a
-device for writing and clears any prior selection.
-
-If Linux denies raw access, press `r` to authorize device operations through
-`sudo`. This works for mounted and unmounted cards. The helper repeats discovery
-and matches the device name, kernel disk sequence, capacity and mount IDs before
-probing or detaching eligible desktop mounts. A busy filesystem stops preparation.
-The read-only probe returns a fingerprint of the complete card inventory,
-including partition signatures. A denied probe or changed card stays unselectable.
-Preparing a mounted card returns the post-unmount probe in the same authorization.
-Opening an image never requests authorization. It can reuse a previous dashboard
-probe only if the kernel and udev inventory still matches. A failed session
-clears the selection and shows the failed check until dismissed.
+Device inventory is automatic and passive: events and periodic reconciliation update the list without a refresh button. Opening an image, browsing, or passively detecting media never prompts, unmounts or writes. Unprivileged metadata is shown; raw preview access is deferred until explicitly requested. Where Linux denies raw access, OS-managed authorization is requested only for an explicit operation and is bound to the selected media snapshot. Unknown USB flash drives remain excluded because no reviewed positive hardware fixture exists in this repository; internal disks, USB HDD/SSD enclosures, host/swap/RAID/LVM/backing storage, remote and ambiguous media are excluded before raw opens.
 
 ## Write preparation
 

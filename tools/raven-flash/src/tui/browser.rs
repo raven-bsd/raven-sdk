@@ -170,6 +170,7 @@ pub(super) fn render_popup(buf: &mut Buffer, canvas: Rect, app: &App) {
         BrowserPurpose::Image => "Open image",
         BrowserPurpose::Overlay => "Select overlay directory",
         BrowserPurpose::Output => "Choose output image",
+        BrowserPurpose::Export => "Export removals",
     };
     let header = Rect {
         x: inner.x + 2,
