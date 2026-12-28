@@ -95,6 +95,51 @@ fn key(code: KeyCode) -> KeyEvent {
 }
 
 #[test]
+fn save_dialog_shows_long_location_and_direct_flash_guidance() {
+    let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    let dir = image_dir.path().join("nested-path-".repeat(8));
+    fs::create_dir(&dir).unwrap();
+    let saved = dir.join("ravenbsd-rpi4-0.1-release-custom.img");
+    app.output = Some(saved.clone());
+    app.focus = MainFocus::Actions;
+    app.action_index = app
+        .actions()
+        .iter()
+        .position(|a| a.id == ActionId::Save)
+        .unwrap();
+    app.on_key(key(KeyCode::Enter));
+    let request = app.take_worker_request().unwrap();
+    assert!(!request.flash);
+    let result = raven_flash_core::run_deploy(
+        &request,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    app.finish_deploy(Ok(result));
+    let text = render_app(&app, 80, 24);
+    assert!(text.contains("Use saved image"));
+    assert!(text.contains("No card was written"));
+    assert!(text.contains("ravenbsd-rpi4-0.1-release-custom.img"));
+    assert!(!text.contains("Remove the card"));
+    assert_eq!(
+        wrap_result(&[saved.display().to_string()], 70).concat(),
+        saved.display().to_string()
+    );
+    app.on_key(key(KeyCode::Enter));
+    let text = render_app(&app, 100, 34);
+    assert!(text.contains("Custom image"));
+    assert!(text.contains("Flash as-is"));
+    assert!(text.contains("Flash saved image"));
+    assert!(!text.contains("-custom-custom.img"));
+    let compact = render_app(&app, 38, 20);
+    assert!(compact.contains("Custom: flash as-is"));
+    assert!(compact.contains("-custom.img"));
+    assert_eq!(app.image_info().unwrap().path, saved);
+    assert!(app.take_worker_request().is_none());
+}
+
+#[test]
 fn main_screen_uses_rtop_shell_title_rules_and_palette() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.set_devices(

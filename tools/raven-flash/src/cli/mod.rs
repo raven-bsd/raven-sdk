@@ -370,6 +370,8 @@ pub fn inspection_lines(opened: &OpenedImage, verbose: bool) -> Vec<String> {
         human_bytes(info.size)
     ));
     lines.push(format!("SHA-256               {}", info.sha256));
+    lines.extend(verification_lines(info, verbose));
+    lines.push(String::new());
     lines.push(format!(
         "Operating system      {} {}",
         info.os_name,
@@ -444,7 +446,6 @@ pub fn inspection_lines(opened: &OpenedImage, verbose: bool) -> Vec<String> {
         info.root_fs.total_inodes
     ));
     lines.push(String::new());
-    lines.extend(verification_lines(info, verbose));
     for warning in &info.warnings {
         lines.push(format!("Warning               {warning}"));
     }

@@ -19,7 +19,7 @@ use ratatui_glamour::{
 };
 use raven_flash_core::{Stage, human_bytes};
 use raven_overlay::ChangeKind;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
     ActionItem, App, BrowserKind, BrowserPurpose, MainFocus, Modal, ProgressState, Screen, YesNo,
@@ -55,6 +55,10 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         return;
     }
     let hints = match app.screen {
+        Screen::Main if app.saved_copy.is_some() && !app.direct_custom() => {
+            " s use saved image  Tab focus  Enter select  r refresh/unmount  v details  q quit "
+                .to_owned()
+        }
         Screen::Main => {
             " q quit  Tab focus  ↑↓ select  Enter open  F1 help  v details  r refresh/unmount "
                 .to_owned()
@@ -113,7 +117,21 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
             } else {
                 Style::new().fg(theme.success[1])
             };
-            lines.push((format!("Base image   {}", info.path.display()), path_style));
+            let label = if app.direct_custom() {
+                "Custom image"
+            } else {
+                "Base image  "
+            };
+            lines.push((
+                format!(
+                    "{label} {}",
+                    path_tail(
+                        &info.path.display().to_string(),
+                        content.width.saturating_sub(13)
+                    )
+                ),
+                path_style,
+            ));
             let arch = info
                 .architecture
                 .clone()
@@ -125,18 +143,25 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
                 .unwrap_or_else(|| "architecture unknown".into());
             let platform = info.platform.as_deref().unwrap_or("platform unknown");
             let profile = info.profile.as_deref().unwrap_or("profile unknown");
-            lines.push((
-                format!(
-                    "Identity     {} {}  ·  {}  ·  {} / {}  ·  kernel {}",
-                    info.os_name,
-                    info.os_version.as_deref().unwrap_or("?"),
-                    profile,
-                    platform,
-                    arch,
-                    info.kernel_revision.as_deref().unwrap_or("unknown")
-                ),
-                Style::new().fg(theme.fg),
-            ));
+            if app.direct_custom() {
+                lines.push((
+                    "Flash as-is  Overlays included. Select a card, then choose Flash.".into(),
+                    Style::new().fg(theme.success[1]),
+                ));
+            } else {
+                lines.push((
+                    format!(
+                        "Identity     {} {}  ·  {}  ·  {} / {}  ·  kernel {}",
+                        info.os_name,
+                        info.os_version.as_deref().unwrap_or("?"),
+                        profile,
+                        platform,
+                        arch,
+                        info.kernel_revision.as_deref().unwrap_or("unknown")
+                    ),
+                    Style::new().fg(theme.fg),
+                ));
+            }
             let status = if info.verification.deployable() {
                 format!(
                     "structural valid  ·  {}  ·  checksum {}  ·  {} bytes  ·  sha256 {}",
@@ -236,12 +261,20 @@ fn render_compact_main(buf: &mut Buffer, body: Rect, app: &App) {
     let mut lines = Vec::new();
     lines.push((
         match &app.base {
-            Some(opened) => format!("Image: {}", opened.info.path.display()),
+            Some(opened) => format!(
+                "Image: {}",
+                path_tail(
+                    &opened.info.path.display().to_string(),
+                    body.width.saturating_sub(7)
+                )
+            ),
             None => "Image: (none) — Enter to choose".into(),
         },
         Style::new().fg(theme.fg),
     ));
-    lines.push((
+    let output = if app.direct_custom() {
+        "Custom: flash as-is".into()
+    } else {
         format!(
             "Overlays: {}  Output: {}",
             app.overlays.len(),
@@ -249,9 +282,9 @@ fn render_compact_main(buf: &mut Buffer, body: Rect, app: &App) {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "(flash only)".into())
-        ),
-        Style::new().fg(theme.muted),
-    ));
+        )
+    };
+    lines.push((output, Style::new().fg(theme.muted)));
     lines.push((
         format!(
             "Devices: {}  Plan: {}",
@@ -298,7 +331,11 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
             buf,
             content,
             &[(
-                "(none — add an overlay directory)".into(),
+                if app.direct_custom() {
+                    "Already included in the saved image.".into()
+                } else {
+                    "(none — add an overlay directory)".into()
+                },
                 Style::new().fg(theme.muted),
             )],
             0,
@@ -345,19 +382,20 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
         Style::new().fg(theme.fg)
     };
     fill_row(buf, content, content.y, style);
-    let text = app
-        .output
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "(flash-only: compose temporary image)".into());
-    put(
-        buf,
-        content.x,
-        content.y,
-        content.width,
-        &format!("Output image  {text}"),
-        style,
-    );
+    let text = if app.direct_custom() {
+        "Direct flash · no new image required".to_owned()
+    } else {
+        let path = app
+            .output
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "(flash-only: compose temporary image)".into());
+        format!(
+            "Output image  {}",
+            path_tail(&path, content.width.saturating_sub(14))
+        )
+    };
+    put(buf, content.x, content.y, content.width, &text, style);
 }
 
 fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
@@ -425,7 +463,11 @@ fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
                 lines.push((error.clone(), Style::new().fg(theme.error[1])));
             } else {
                 lines.push((
-                    "Add an overlay directory to preview filesystem changes.".into(),
+                    if app.direct_custom() {
+                        "Flash the verified copy without reapplying overlays.".into()
+                    } else {
+                        "Add an overlay directory to preview filesystem changes.".into()
+                    },
                     Style::new().fg(theme.muted),
                 ));
             }
@@ -1097,6 +1139,7 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                 "  Esc               back, cancel or dismiss".into(),
                 "  F1                this help".into(),
                 "  v                 detailed diagnostics".into(),
+                "  s                 use the last saved copy without reapplying overlays".into(),
                 "  r                 refresh and unmount selected/sole SD card; in browser: reload directory".into(),
                 "  q                 quit when no write is active".into(),
                 String::new(),
@@ -1143,7 +1186,8 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
             );
         }
         Modal::Diagnostics { scroll } => {
-            let lines = app.diagnostics_lines();
+            let width = canvas.width.saturating_sub(4).clamp(20, 88);
+            let lines = wrap_result(&app.diagnostics_lines(), usize::from(width - 6));
             render_scrolling_modal(
                 buf,
                 app,
@@ -1289,8 +1333,9 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
             title,
             lines,
         } => {
-            let width = 78.min(canvas.width.saturating_sub(4)).max(24);
-            let height = (lines.len() as u16 + 7)
+            let width = 100.min(canvas.width.saturating_sub(4)).max(18);
+            let wrapped = wrap_result(lines, usize::from(width.saturating_sub(6)));
+            let height = (wrapped.len().saturating_add(7).min(u16::MAX as usize) as u16)
                 .min(canvas.height.saturating_sub(2))
                 .max(7);
             let panel = centered_rect(canvas, width, height);
@@ -1301,7 +1346,9 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                 app.theme.error[1]
             };
             draw_gradient_headline_colored(buf, inner, app, title, 0, color);
-            for (y, line) in (inner.y + 2..).zip(lines.iter()) {
+            let visible = usize::from(inner.height.saturating_sub(4));
+            let scroll = app.result_scroll.min(wrapped.len().saturating_sub(visible));
+            for (y, line) in (inner.y + 2..).zip(wrapped.iter().skip(scroll)) {
                 if y + 2 >= inner.bottom() {
                     break;
                 }
@@ -1320,12 +1367,24 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                         .bg(app.theme.overlay),
                 );
             }
+            let saved = *success && app.progress.as_ref().is_some_and(|p| !p.request.flash);
+            let button = if saved { "Use saved image" } else { "Continue" };
+            if wrapped.len() > visible && inner.width > 35 {
+                put(
+                    buf,
+                    inner.x + 1,
+                    inner.y + 1,
+                    inner.width - 2,
+                    "Up/Down: scroll",
+                    Style::new().fg(app.theme.muted),
+                );
+            }
             draw_modal_buttons(
                 buf,
                 inner,
                 inner.bottom().saturating_sub(2),
                 app,
-                &[("Continue", true)],
+                &[(button, true)],
             );
         }
     }
@@ -1504,7 +1563,13 @@ fn draw_gradient_headline_colored(
 }
 
 fn draw_modal_buttons(buf: &mut Buffer, inner: Rect, y: u16, app: &App, buttons: &[(&str, bool)]) {
-    let width = 11u16;
+    let width = buttons
+        .iter()
+        .map(|(label, _)| label.width() as u16 + 2)
+        .max()
+        .unwrap_or(11)
+        .max(11)
+        .min(inner.width);
     let gap = 2u16;
     let total = buttons.len() as u16 * width + gap * (buttons.len().saturating_sub(1) as u16);
     let mut x = inner.x + inner.width.saturating_sub(total) / 2;
@@ -1648,8 +1713,11 @@ fn render_title(buf: &mut Buffer, area: Rect, app: &App) {
         ),
     ];
     if let Some(info) = app.image_info() {
-        let arch = info.architecture.as_deref().unwrap_or("elf");
-        segments.push((format!(" {arch} "), theme.processing[4], theme.fg));
+        if app.direct_custom() {
+            segments.push((" Custom · flash as-is ".into(), theme.success[0], theme.fg));
+        } else if let Some(arch) = info.architecture.as_deref() {
+            segments.push((format!(" {arch} "), theme.processing[4], theme.fg));
+        }
     }
     if !app.overlays.is_empty() {
         segments.push((
@@ -1763,6 +1831,42 @@ fn inset(area: Rect) -> Rect {
         area.width.saturating_sub(2),
         area.height,
     )
+}
+
+fn path_tail(path: &str, width: u16) -> String {
+    let width = usize::from(width);
+    if path.width() <= width {
+        return path.to_owned();
+    }
+    let mut remaining = width.saturating_sub(3);
+    let mut start = path.len();
+    for (index, ch) in path.char_indices().rev() {
+        let Some(left) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
+            break;
+        };
+        start = index;
+        remaining = left;
+    }
+    format!("...{}", &path[start..])
+}
+
+fn wrap_result(lines: &[String], width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in lines {
+        let mut start = 0;
+        let mut used = 0;
+        for (index, ch) in line.char_indices() {
+            let cells = ch.width().unwrap_or(0);
+            if used + cells > width && index > start {
+                rows.push(line[start..index].to_owned());
+                used = 0;
+                start = index;
+            }
+            used += cells;
+        }
+        rows.push(line[start..].to_owned());
+    }
+    rows
 }
 
 fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, value: &str, style: Style) -> u16 {

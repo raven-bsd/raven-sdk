@@ -105,6 +105,16 @@ Cancellation/interruption never publishes a partial image as successful.
 
 ## TUI controls
 
+After **Save customised image**, the dialog shows the saved filename and full
+location. Press **Enter** to use the verified copy without reapplying overlays.
+**Esc** keeps the original editing session; **s** on the dashboard reopens the
+last saved copy in this session. Use Up/Down to scroll long results.
+
+On later launches, the image browser marks SDK copies with `[Custom]` based
+on their manifest. Opening the file verifies its contents and sidecars. For
+**Flash as-is**, select the destination with Enter, then Tab to **Flash saved
+image**. No write starts without exact device-path confirmation.
+
 - `Tab` / `Shift-Tab` — move focus between Image, Overlays, Output, Destinations
   and Actions.
 - `Arrow keys` — navigate sections, actions, browser entries and preview rows.

@@ -389,6 +389,69 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
 }
 
 #[test]
+fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card() {
+    let (_workspace, mut app) = ready_app(true);
+    let original = app.image_info().unwrap().path.clone();
+    activate_action(&mut app, ActionId::Save);
+    let request = app.take_worker_request().unwrap();
+    assert!(!request.flash);
+    let saved = request.output.clone().unwrap();
+    let result =
+        raven_flash_core::run_deploy(&request, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    app.finish_deploy(Ok(result));
+    let lines = app.last_result.as_ref().unwrap();
+    assert!(lines.contains(saved.to_str().unwrap()));
+    assert!(lines.contains("No card was written"));
+    assert!(!lines.contains("Remove the card"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.image_info().unwrap().path, original);
+    assert_eq!(app.overlays.len(), 1);
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.image_info().unwrap().path, saved);
+    assert!(app.direct_custom());
+    assert_eq!(app.focus, MainFocus::Devices);
+    assert_eq!(app.selected_device, None);
+    assert!(app.overlays.is_empty() && app.plan.is_none());
+    assert!(app.take_worker_request().is_none());
+    assert_eq!(
+        app.take_discovery_request(),
+        Some((app.image_info().unwrap().size, false))
+    );
+    app.open_browser(BrowserPurpose::Image);
+    let row = app
+        .browser_state()
+        .unwrap()
+        .entries
+        .iter()
+        .find(|row| row.path == saved)
+        .unwrap();
+    assert!(row.name.starts_with("[Custom] "));
+    press(&mut app, KeyCode::Esc);
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.focus = MainFocus::Devices;
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.actions()[app.action_index].id, ActionId::Flash);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.take_worker_request().is_none());
+}
+
+#[test]
+fn changed_copy_does_not_discard_the_editing_session() {
+    let (_workspace, mut app) = ready_app(true);
+    let original = app.image_info().unwrap().path.clone();
+    app.saved_copy = Some((original.clone(), "changed".into()));
+    press(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.overlays.len(), 1);
+    assert_eq!(app.image_info().unwrap().path, original);
+    assert!(app.notice.unwrap().contains("Cannot use saved copy"));
+}
+
+#[test]
 fn progress_tracks_stages_cancellation_and_persistent_results() {
     let (workspace, mut app) = ready_app(true);
     let output = workspace

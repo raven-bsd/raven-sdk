@@ -293,6 +293,10 @@ pub struct App {
     pending_discovery: Option<(u64, bool)>,
     /// Last completed result lines (for diagnostics/history).
     pub last_result: Option<String>,
+    /// Persistent output from the latest successful save, pinned to its digest.
+    pub saved_copy: Option<(PathBuf, String)>,
+    /// First visible wrapped line of the result dialog.
+    pub result_scroll: usize,
 }
 
 fn default_output_for(image: &Path) -> Option<PathBuf> {
@@ -339,6 +343,8 @@ impl App {
             cancel_flag: None,
             pending_discovery: Some((0, false)),
             last_result: None,
+            saved_copy: None,
+            result_scroll: 0,
         }
     }
 
@@ -398,20 +404,55 @@ impl App {
     /// Select and inspect a base image.
     pub fn select_image(&mut self, path: PathBuf) {
         match open_image(&path) {
-            Ok(opened) => {
-                let size = opened.info.size;
-                self.base = Some(opened);
-                self.base_error = None;
-                self.output = default_output_for(&path);
-                self.selected_device = None;
-                self.pending_discovery = Some((size, false));
-                self.notice = Some(format!("Selected base image {}", path.display()));
-                self.recompute_plan();
-            }
+            Ok(opened) => self.set_image(opened),
             Err(error) => {
                 self.base = None;
                 self.base_error = Some(format!("{}: {error}", path.display()));
                 self.recompute_plan();
+            }
+        }
+    }
+
+    fn set_image(&mut self, opened: OpenedImage) {
+        self.output = default_output_for(&opened.info.path);
+        self.pending_discovery = Some((opened.info.size, false));
+        self.notice = Some(format!("Selected image {}", opened.info.path.display()));
+        self.base = Some(opened);
+        self.base_error = None;
+        self.selected_device = None;
+        self.recompute_plan();
+    }
+
+    /// A verified, previously composed image with no additional overlays.
+    pub fn direct_custom(&self) -> bool {
+        self.overlays.is_empty()
+            && self.image_info().is_some_and(|info| {
+                info.verification.developer_modified && info.verification.deployable()
+            })
+    }
+
+    fn use_saved_copy(&mut self) {
+        let Some((path, digest)) = &self.saved_copy else {
+            return;
+        };
+        match open_image(path) {
+            Ok(opened)
+                if opened.info.sha256 == *digest
+                    && opened.info.verification.developer_modified
+                    && opened.info.verification.deployable() =>
+            {
+                self.overlays.clear();
+                self.selected_overlay = 0;
+                self.set_image(opened);
+                self.focus = MainFocus::Devices;
+                self.notice = Some("Saved copy selected. Choose a card, then choose Flash.".into());
+            }
+            result => {
+                let reason = result
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "image or sidecars changed".into());
+                self.notice = Some(format!("Cannot use saved copy: {reason}"));
             }
         }
     }
@@ -756,8 +797,20 @@ impl App {
             ActionItem {
                 id: ActionId::Flash,
                 label: selected_device
-                    .map(|device| format!("Flash to {}", device.path))
-                    .unwrap_or_else(|| "Flash to selected SD card".into()),
+                    .map(|device| {
+                        if self.direct_custom() {
+                            format!("Flash saved image to {}", device.path)
+                        } else {
+                            format!("Flash to {}", device.path)
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        if self.direct_custom() {
+                            "Flash saved image to selected SD card".into()
+                        } else {
+                            "Flash to selected SD card".into()
+                        }
+                    }),
                 enabled: flash_enabled,
                 hint: flash_reason,
             },
@@ -972,21 +1025,37 @@ impl App {
             return;
         };
         let request = progress.request.clone();
+        self.result_scroll = 0;
         match result {
             Ok(result) => {
                 let mut lines = Vec::new();
-                lines.push(format!("Image: {}", result.image_path.display()));
+                if request.output.is_some() {
+                    let path = std::path::absolute(&result.image_path)
+                        .unwrap_or(result.image_path.clone());
+                    lines.push(format!(
+                        "Saved: {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    lines.push(format!("Location: {}", path.display()));
+                    self.saved_copy = Some((path, result.image_sha256.clone()));
+                } else if request.overlays.is_empty() {
+                    lines.push(format!("Image: {}", result.image_path.display()));
+                } else {
+                    lines.push("Temporary image only. No copy was saved.".into());
+                }
+                if !result.flashed {
+                    lines.push("No card was written. Overlays are included in the copy.".into());
+                    lines.push(
+                        "Enter: use saved image and select a card. Esc: keep editing.".into(),
+                    );
+                }
                 lines.push(format!("SHA-256: {}", result.image_sha256));
                 lines.push(format!(
                     "Size: {} bytes ({})",
                     result.image_size,
                     raven_image::human_bytes(result.image_size)
                 ));
-                if let Some(composed) = &result.composed {
-                    lines.push(format!(
-                        "Customised image saved: {}",
-                        composed.output.display()
-                    ));
+                if result.composed.is_some() {
                     lines.push(format!("Overlay operations: {}", result.overlay_operations));
                 }
                 if result.flashed {
@@ -1001,8 +1070,8 @@ impl App {
                     lines.push(
                         "All writes flushed and every written byte verified by read-back.".into(),
                     );
+                    lines.push("Remove the card safely before booting.".into());
                 }
-                lines.push("Remove the card safely before booting.".into());
                 self.last_result = Some(lines.join("\n"));
                 self.modal = Some(Modal::Result {
                     success: true,
@@ -1301,8 +1370,20 @@ impl App {
                 title,
                 lines,
             }) => match key.code {
+                KeyCode::Enter
+                    if success && self.progress.as_ref().is_some_and(|p| !p.request.flash) =>
+                {
+                    self.dismiss_result();
+                    self.use_saved_copy();
+                }
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => self.dismiss_result(),
                 _ => {
+                    match key.code {
+                        KeyCode::Down => self.result_scroll = self.result_scroll.saturating_add(1),
+                        KeyCode::Up => self.result_scroll = self.result_scroll.saturating_sub(1),
+                        KeyCode::Home => self.result_scroll = 0,
+                        _ => {}
+                    }
                     // Keep the result visible until explicitly dismissed.
                     self.modal = Some(Modal::Result {
                         success,
@@ -1317,6 +1398,7 @@ impl App {
 
     fn handle_main_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('s') if self.saved_copy.is_some() => self.use_saved_copy(),
             KeyCode::Char('q') => {
                 self.modal = Some(Modal::Quit { choice: YesNo::No });
             }
@@ -1415,6 +1497,15 @@ impl App {
                         device.path,
                         device.display_name()
                     ));
+                    if self.direct_custom()
+                        && let Some(index) =
+                            self.actions().iter().position(|a| a.id == ActionId::Flash)
+                    {
+                        self.action_index = index;
+                        self.notice = Some(
+                            "Card selected. Tab to Flash saved image, then Enter to review.".into(),
+                        );
+                    }
                 }
             }
             MainFocus::Actions => {
@@ -1562,6 +1653,28 @@ impl App {
     }
 }
 
+// A browser badge is a hint only. Opening the image checks both sidecars
+// against its actual bytes before any deployment action becomes available.
+fn custom_manifest_hint(path: &Path) -> bool {
+    use std::io::Read;
+    if path.extension().is_none_or(|ext| ext != "img") {
+        return false;
+    }
+    let manifest = path.with_extension("manifest.json");
+    if !fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() <= 65536) {
+        return false;
+    }
+    let Ok(file) = fs::File::open(manifest) else {
+        return false;
+    };
+    let Ok(data) = serde_json::from_reader::<_, serde_json::Value>(file.take(65537)) else {
+        return false;
+    };
+    data["kind"] == "raven-sdk-composed-image"
+        && data["developer_modified"] == true
+        && data["image_name"].as_str() == path.file_name().and_then(|name| name.to_str())
+}
+
 fn refresh_browser_entries(browser: &mut Browser) {
     let mut rows = Vec::new();
     if let Some(parent) = browser.current_dir.parent() {
@@ -1625,6 +1738,13 @@ fn refresh_browser_entries(browser: &mut Browser) {
     }
     dirs.sort_by_key(|entry| entry.name.to_lowercase());
     files.sort_by_key(|entry| entry.name.to_lowercase());
+    if browser.purpose == BrowserPurpose::Image {
+        for entry in &mut files {
+            if custom_manifest_hint(&entry.path) {
+                entry.name = format!("[Custom] {}", entry.name);
+            }
+        }
+    }
     rows.extend(dirs);
     rows.extend(files);
     browser.entries = rows;
