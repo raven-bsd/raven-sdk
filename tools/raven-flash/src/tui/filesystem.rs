@@ -96,7 +96,7 @@ pub(super) fn render_modal(
             })
             .collect();
         let header = Style::new()
-            .fg(theme.highlight)
+            .fg(theme.success[2])
             .add_modifier(Modifier::BOLD);
         let selected_style = Style::new().fg(theme.fg).bg(theme.selected);
         let normal = Style::new().fg(theme.fg);

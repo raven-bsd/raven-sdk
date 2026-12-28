@@ -51,29 +51,18 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     if body.width < 18 || body.height < 3 {
         return;
     }
-    let show_tabs = matches!(app.screen, Screen::Main | Screen::Browser | Screen::Preview);
-    let show_action = matches!(
-        app.screen,
-        Screen::Main | Screen::Browser | Screen::Result | Screen::Preview
-    );
+    let show_action = matches!(app.screen, Screen::Result);
     let show_notice = matches!(app.screen, Screen::Main | Screen::Browser | Screen::Preview)
         && app.notice.is_some();
-    let layout = chrome::WindowLayout::new(canvas, body, show_tabs, show_action, show_notice);
-    if let Some(tabs) = layout.tabs {
-        chrome::render_tab_strip(buf, tabs, app);
-    }
+    let layout = chrome::WindowLayout::new(canvas, body, show_action, show_notice);
     let hints = match app.screen {
-        Screen::Main => match app.tab {
-            super::app::Tab::Flash if app.saved_copy.is_some() && !app.direct_custom() => {
-                " s use saved copy  Tab focus  ←→ tabs  ↑↓ select  Enter activate  i details  F1 help  q quit ".to_owned()
-            }
-            super::app::Tab::Flash => {
-                " Tab focus  ←→ tabs  ↑↓ select  Enter activate  i details  F1 help  q quit ".to_owned()
-            }
-            super::app::Tab::Customise => {
-                " Tab focus  ←→ tabs  Enter activate  i details  F1 help  q quit ".to_owned()
-            }
-        },
+        Screen::Main if app.saved_copy.is_some() && !app.direct_custom() => {
+            " s use saved copy  Tab focus  ↑↓ select  Enter activate  i details  F1 help  q quit "
+                .to_owned()
+        }
+        Screen::Main => {
+            " Tab focus  ↑↓ select  Enter activate  i details  F1 help  q quit ".to_owned()
+        }
         Screen::Browser => {
             " Enter open/select  ← parent  ~ home  p path  Esc cancel  F1 help ".to_owned()
         }
@@ -130,13 +119,13 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         return;
     }
     match app.screen {
-        Screen::Main => render_main(buf, body, action, app),
+        Screen::Main => render_main(buf, body, app),
         Screen::Browser => {
-            render_main(buf, body, action, app);
+            render_main(buf, body, app);
             super::browser::render_popup(buf, canvas, app);
         }
         Screen::Preview => {
-            render_main(buf, body, action, app);
+            render_main(buf, body, app);
             super::changes::render_popup(buf, canvas, app);
         }
         Screen::Progress => super::progress::render(buf, body, app),
@@ -147,10 +136,101 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
 }
 
-fn render_main(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
-    match app.tab {
-        super::app::Tab::Flash => super::flash_tab::render(buf, body, action, app),
-        super::app::Tab::Customise => super::customise::render(buf, body, action, app),
+fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
+    const SIDE_BY_SIDE_MIN_WIDTH: u16 = 76;
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    if body.width >= SIDE_BY_SIDE_MIN_WIDTH {
+        let gap = 1u16;
+        let usable = body.width.saturating_sub(gap);
+        let left_width = usable / 2;
+        let right_width = usable.saturating_sub(left_width);
+        let left = Rect {
+            x: body.x,
+            y: body.y,
+            width: left_width,
+            height: body.height,
+        };
+        let right = Rect {
+            x: body.x.saturating_add(left_width).saturating_add(gap),
+            y: body.y,
+            width: right_width,
+            height: body.height,
+        };
+        let divider_x = body.x.saturating_add(left_width);
+        for y in body.y..body.bottom() {
+            put(
+                buf,
+                divider_x,
+                y,
+                1,
+                glyph(app.ascii, "│", "|"),
+                Style::new().fg(app.theme.divider).bg(app.theme.surface),
+            );
+        }
+        render_pane(buf, left, app, true);
+        render_pane(buf, right, app, false);
+    } else {
+        let gap = u16::from(body.height > 6);
+        let usable = body.height.saturating_sub(gap);
+        let top_height = usable / 2;
+        let bottom_height = usable.saturating_sub(top_height);
+        let top = Rect {
+            x: body.x,
+            y: body.y,
+            width: body.width,
+            height: top_height,
+        };
+        let bottom = Rect {
+            x: body.x,
+            y: body.y.saturating_add(top_height).saturating_add(gap),
+            width: body.width,
+            height: bottom_height,
+        };
+        if gap == 1 {
+            for x in body.x..body.right() {
+                put(
+                    buf,
+                    x,
+                    body.y.saturating_add(top_height),
+                    1,
+                    glyph(app.ascii, "─", "-"),
+                    Style::new().fg(app.theme.divider).bg(app.theme.surface),
+                );
+            }
+        }
+        render_pane(buf, top, app, true);
+        render_pane(buf, bottom, app, false);
+    }
+}
+
+fn render_pane(buf: &mut Buffer, area: Rect, app: &App, flash: bool) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let action_height = if area.height >= 4 {
+        3
+    } else if area.height >= 2 {
+        1
+    } else {
+        0
+    };
+    let content_height = area.height.saturating_sub(action_height);
+    let content = Rect {
+        height: content_height,
+        ..area
+    };
+    let action = (action_height > 0).then_some(Rect {
+        x: area.x,
+        y: area.y.saturating_add(content_height),
+        width: area.width,
+        height: action_height,
+    });
+    if flash {
+        super::flash_tab::render(buf, content, action, app);
+    } else {
+        super::customise::render(buf, content, action, app);
     }
 }
 
@@ -160,8 +240,7 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
         Modal::Help { scroll } => {
             let mut lines = vec![
                 "Global".into(),
-                "  Left / Right     switch Flash and Customise tabs outside editors".into(),
-                "  Tab / Shift-Tab  move focus between visible controls".into(),
+                "  Tab / Shift-Tab  move focus across the Flash and Customise panes".into(),
                 "  Arrow keys       navigate lists, cards and scrollable details".into(),
                 "  Enter            activate the focused control or confirm".into(),
                 "  Esc              back, cancel, dismiss or Done".into(),
@@ -206,28 +285,32 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                         "  Safe removal appears only after verified read-back and release.".into(),
                     );
                 }
-                Screen::Main => match app.tab {
-                    super::app::Tab::Flash => {
-                        lines.push("Flash tab".into());
-                        lines.push(
-                            "  Image and Destination are reached with Tab or Shift-Tab.".into(),
-                        );
-                        lines.push("  Enter on Destination explicitly selects one card and moves to Flash.".into());
-                        lines.push("  Highlighting alone never selects or flashes a card.".into());
-                        lines.push("  Flash uses the verified loaded image as-is; unsaved edits stay separate.".into());
-                    }
-                    super::app::Tab::Customise => {
-                        lines.push("Customise tab".into());
-                        lines.push("  Ordered overlays: Add, Remove, Move up and Move down via Tab + Enter.".into());
-                        lines.push(
-                            "  Later overlays override earlier entries; Preview opens the diff."
-                                .into(),
-                        );
-                        lines.push(
-                            "  Save composes and verifies a new non-colliding output copy.".into(),
-                        );
-                    }
-                },
+                Screen::Main => {
+                    lines.push("Dashboard".into());
+                    lines.push(
+                        "  Left pane: Image, Destination, Media information and Flash action."
+                            .into(),
+                    );
+                    lines.push(
+                        "  Right pane: Overlays, Image filesystem summary and Output image.".into(),
+                    );
+                    lines.push(
+                        "  Enter on Destination explicitly selects one card and moves to Flash."
+                            .into(),
+                    );
+                    lines.push("  Highlighting alone never selects or flashes a card.".into());
+                    lines.push(
+                        "  Flash uses the verified loaded image as-is; unsaved edits stay separate."
+                            .into(),
+                    );
+                    lines.push(
+                        "  Ordered overlays: Add, Remove, Move up and Move down; Preview opens the diff."
+                            .into(),
+                    );
+                    lines.push(
+                        "  Save composes and verifies a new non-colliding output copy.".into(),
+                    );
+                }
             }
             lines.push(String::new());
             lines.push("Confirmation".into());
@@ -337,7 +420,7 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                         .bg(app.theme.overlay),
                 );
             }
-            let button = "Enter / Esc: close";
+            let button = "Close";
             if wrapped.len() > visible && inner.width > 35 {
                 put(
                     buf,
@@ -605,21 +688,116 @@ fn draw_gradient_headline_colored(
     }
 }
 
-fn draw_modal_buttons(buf: &mut Buffer, inner: Rect, y: u16, app: &App, buttons: &[(&str, bool)]) {
-    let width = buttons
-        .iter()
-        .map(|(label, _)| label.width() as u16 + 2)
-        .max()
-        .unwrap_or(11)
-        .max(11)
-        .min(inner.width);
-    let gap = 2u16;
-    let total = buttons.len() as u16 * width + gap * (buttons.len().saturating_sub(1) as u16);
-    let mut x = inner.x + inner.width.saturating_sub(total) / 2;
-    for (label, selected) in buttons {
-        draw_modal_button(buf, Rect::new(x, y, width, 1), label, *selected, app.theme);
-        x += width + gap;
+pub(super) fn button_width(label: &str) -> u16 {
+    (label.width() as u16).saturating_add(4).max(9)
+}
+
+pub(super) fn draw_button(
+    buf: &mut Buffer,
+    area: Rect,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    theme: DashboardTheme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
     }
+    let (bg, fg) = if selected {
+        (theme.button_selected_bg, theme.button_fg)
+    } else if enabled {
+        (theme.button_unselected_bg, theme.button_fg)
+    } else {
+        (theme.divider, theme.muted)
+    };
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            put(buf, x, y, 1, " ", Style::new().bg(bg));
+        }
+    }
+    let label_width = label.width() as u16;
+    let x = if label_width >= area.width {
+        area.x
+    } else {
+        area.x + area.width.saturating_sub(label_width) / 2
+    };
+    let mut style = Style::new().fg(fg).bg(bg);
+    if selected {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    put(buf, x, area.y, area.width, label, style);
+}
+
+pub(super) fn draw_right_buttons(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    buttons: &[(&str, bool, bool)],
+) -> u16 {
+    let gap = 2u16;
+    let widths: Vec<u16> = buttons
+        .iter()
+        .map(|(label, _, _)| button_width(label))
+        .collect();
+    let total =
+        widths.iter().sum::<u16>() + gap.saturating_mul(buttons.len().saturating_sub(1) as u16);
+    let start = area.right().saturating_sub(total).max(area.x);
+    let mut x = start;
+    for ((label, selected, enabled), width) in buttons.iter().zip(widths) {
+        let available = area.right().saturating_sub(x);
+        let width = width.min(available);
+        if width == 0 {
+            break;
+        }
+        draw_button(
+            buf,
+            Rect::new(x, area.y, width, 1),
+            label,
+            *selected,
+            *enabled,
+            app.theme,
+        );
+        x = x.saturating_add(width).saturating_add(gap);
+    }
+    start
+}
+
+pub(super) fn draw_modal_buttons(
+    buf: &mut Buffer,
+    inner: Rect,
+    y: u16,
+    app: &App,
+    buttons: &[(&str, bool)],
+) {
+    let gap = 2u16;
+    let widths: Vec<u16> = buttons
+        .iter()
+        .map(|(label, _)| button_width(label))
+        .collect();
+    let total =
+        widths.iter().sum::<u16>() + gap.saturating_mul(buttons.len().saturating_sub(1) as u16);
+    let mut x = inner.x + inner.width.saturating_sub(total) / 2;
+    for ((label, selected), width) in buttons.iter().zip(widths) {
+        draw_button(
+            buf,
+            Rect::new(x, y, width, 1),
+            label,
+            *selected,
+            true,
+            app.theme,
+        );
+        x = x.saturating_add(width).saturating_add(gap);
+    }
+}
+
+fn draw_modal_button(
+    buf: &mut Buffer,
+    area: Rect,
+    label: &str,
+    selected: bool,
+    theme: DashboardTheme,
+) {
+    draw_button(buf, area, label, selected, true, theme);
 }
 
 pub(super) fn render_ascii_gradient_panel(
@@ -675,31 +853,6 @@ pub(super) fn render_ascii_gradient_panel(
     }
 }
 
-fn draw_modal_button(
-    buf: &mut Buffer,
-    area: Rect,
-    label: &str,
-    selected: bool,
-    theme: DashboardTheme,
-) {
-    let bg = if selected {
-        theme.button_selected_bg
-    } else {
-        theme.button_unselected_bg
-    };
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            put(buf, x, y, 1, " ", Style::new().bg(bg));
-        }
-    }
-    let x = area.x + area.width.saturating_sub(label.width() as u16) / 2;
-    let mut style = Style::new().fg(theme.button_fg).bg(bg);
-    if selected {
-        style = style.add_modifier(Modifier::UNDERLINED);
-    }
-    put(buf, x, area.y, area.width, label, style);
-}
-
 pub(super) fn section_rule(
     buf: &mut Buffer,
     area: Rect,
@@ -713,7 +866,7 @@ pub(super) fn section_rule(
     }
     let theme = app.theme;
     let end = area.right().saturating_sub(1);
-    let mut x = area.x + 1;
+    let mut x = area.x;
     x += put(
         buf,
         x,
@@ -912,6 +1065,20 @@ pub(super) fn shorten_suffix(text: &str, width: usize) -> String {
     format!("...{}", &text[start..])
 }
 
+pub(super) fn truncate_text(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cells = ch.width().unwrap_or(0);
+        if used + cells > width {
+            break;
+        }
+        out.push(ch);
+        used += cells;
+    }
+    out
+}
+
 pub(super) fn path_tail(path: &str, width: u16) -> String {
     let width = usize::from(width);
     if path.width() <= width {
@@ -946,6 +1113,43 @@ pub(super) fn wrap_result(lines: &[String], width: usize) -> Vec<String> {
         rows.push(line[start..].to_owned());
     }
     rows
+}
+
+pub(super) fn wrap_words(lines: &[String], width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for line in lines {
+        let mut current = String::new();
+        let mut used = 0usize;
+        for word in line.split_whitespace() {
+            let word_width = word.width();
+            if used > 0 && used + 1 + word_width > width {
+                out.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            if word_width > width {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                let mut chunks = wrap_result(&[word.to_owned()], width);
+                let last = chunks.pop().unwrap_or_default();
+                out.extend(chunks);
+                used = last.width();
+                current = last;
+                continue;
+            }
+            if used > 0 {
+                current.push(' ');
+                used += 1;
+            }
+            current.push_str(word);
+            used += word_width;
+        }
+        if !current.is_empty() || line.is_empty() {
+            out.push(current);
+        }
+    }
+    out
 }
 
 pub(super) fn sanitize_controls(value: &str) -> String {

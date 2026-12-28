@@ -10,6 +10,7 @@ use raven_flash_core::{DeployRequest, DeployResult, Device, Stage};
 use raven_sdk_e2e::{build_image, write_official_sidecars, write_overlay_file};
 use std::fs;
 use std::path::PathBuf;
+use unicode_width::UnicodeWidthChar;
 
 fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     let buffer = terminal.backend().buffer();
@@ -58,9 +59,9 @@ fn render_app(app: &App, width: u16, height: u16) -> String {
     buffer_text(&render_terminal(app, width, height))
 }
 
-fn tab_cell_style(terminal: &Terminal<TestBackend>, label: &str) -> ratatui::style::Style {
+fn label_cell_style(terminal: &Terminal<TestBackend>, label: &str) -> ratatui::style::Style {
     let buffer = terminal.backend().buffer();
-    for row in buffer.area.top().saturating_add(2)..buffer.area.bottom() {
+    for row in buffer.area.top()..buffer.area.bottom() {
         for x in buffer.area.left()..buffer.area.right() {
             let mut found = String::new();
             for dx in 0..label.len() as u16 {
@@ -74,7 +75,7 @@ fn tab_cell_style(terminal: &Terminal<TestBackend>, label: &str) -> ratatui::sty
             }
         }
     }
-    panic!("tab {label} not found");
+    panic!("label {label} not found");
 }
 
 #[test]
@@ -85,7 +86,9 @@ fn blocked_card_is_visible_but_cannot_be_selected() {
         Some("/dev/sdc: card authorization required for explicit device access".into()),
     );
     let text = render_app(&app, 120, 40);
-    assert!(text.contains("/dev/sdc: card authorization required for explicit device access"));
+    assert!(text.contains("/dev/sdc: card authorization"));
+    assert!(text.contains("explicit"));
+    assert!(text.contains("device access"));
     assert!(!text.contains("No eligible removable SD cards"));
     assert!(
         app.diagnostics_lines()
@@ -165,9 +168,10 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     let dashboard = render_app(&startup, 119, 48);
     assert!(dashboard.contains("ravenbsd-rpi4-0.1-release-custom.img"));
     assert!(dashboard.contains("/examples"));
-    assert!(dashboard.contains("s: verify and open latest saved copy"));
+    assert!(dashboard.contains("s: open latest saved copy"));
     let text = render_app(&app, 80, 24);
-    assert!(text.contains("[ Done ]"));
+    assert!(text.contains("Done"));
+    assert!(!text.contains("[ Done ]"));
     assert!(text.contains("No card was written"));
     assert!(text.contains("ravenbsd-rpi4-0.1-release-custom.img"));
     assert!(!text.contains("Remove the card"));
@@ -205,8 +209,7 @@ fn main_screen_uses_rtop_shell_title_rules_and_palette() {
     assert!(text.contains("Destination"));
     assert!(text.contains("Media information"));
     assert!(!text.contains("Actions"));
-    assert!(!text.contains("Changes"));
-    assert!(!text.contains("Overlays"));
+    assert!(text.contains("Overlays"));
     assert!(!text.contains("Refresh"));
     assert!(text.contains("Verified"));
     assert!(text.contains("Generic Mass Storage Class"));
@@ -229,7 +232,8 @@ fn main_screen_uses_rtop_shell_title_rules_and_palette() {
 fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
     let no_source = App::new(false, DashboardTheme::default());
     let empty = render_app(&no_source, 80, 24);
-    assert!(empty.contains("Insert an SD card or USB flash drive."));
+    assert!(empty.contains("Insert an SD card"));
+    assert!(empty.contains("drive.") || empty.contains("USB flash drive."));
     assert!(empty.contains("open a verified image first"));
 
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
@@ -244,14 +248,13 @@ fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
         assert!(text.contains("Destination"));
         assert!(text.contains("/dev/sdc"));
         assert!(text.contains("/dev/sdd"));
-        assert_eq!(text.matches("Manufacturer / model").count(), 1);
+        assert!(text.contains("Flash") || text.contains("Flash to"));
+        assert!(text.contains("Overlays"));
+        assert!(!text.contains("["));
         assert!(!text.contains("Actions"));
-        assert!(!text.contains("Customisation"));
         assert!(!text.contains("Refresh"));
-        assert!(!text.contains("Overlays"));
-        assert!(!text.contains("Changes"));
         assert!(text.contains("Tab focus"));
-        assert!(text.contains("←→ tabs"));
+        assert!(!text.contains("←→ tabs"));
     }
 
     app.set_focus(ControlId::DeviceList);
@@ -260,12 +263,12 @@ fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
     assert!(app.selected_device.is_none(), "highlight never selects");
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.selected_device, Some(other.clone()));
-    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
     assert_eq!(app.focus(), ControlId::Flash);
     assert!(app.take_worker_request().is_none());
     let text = render_app(&app, 80, 24);
-    assert!(text.contains("Writing will erase the installation on /dev/sdd."));
-    assert!(text.contains("[ Flash to /dev/sdd ]"));
+    assert!(text.contains("Writing will erase"));
+    assert!(text.contains("Flash to /dev/sdd"));
+    assert!(!text.contains("[ Flash"));
     app.on_key(key(KeyCode::Enter));
     assert!(app.modal.is_none());
     assert!(app.ready_for_single_action());
@@ -291,26 +294,26 @@ fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
 }
 
 #[test]
-fn customise_tab_shows_summary_without_permanent_diff() {
+fn split_dashboard_shows_flash_and_customise_panes_together() {
     let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.set_focus(ControlId::OverlayList);
-    assert_eq!(app.tab, crate::tui::app::Tab::Customise);
     for (width, height) in [(80, 24), (120, 40)] {
         let text = render_app(&app, width, height);
-        assert!(text.contains("Source image"));
+        assert!(text.contains("Image"));
+        assert!(text.contains("Destination"));
         assert!(text.contains("Overlays"));
         assert!(text.contains("Image filesystem"));
         assert!(text.contains("Inodes:"));
         assert!(text.contains("warnings"));
         assert!(text.contains("Output image"));
         assert!(text.contains("Save image"));
-        assert!(!text.contains("Destination"));
-        assert!(!text.contains("Media information"));
+        assert!(!text.contains("[ Save image ]"));
         assert!(!text.contains("Changes //"));
+        assert_eq!(text.lines().count(), usize::from(height));
     }
     let pending = std::fs::read(app.image_info().unwrap().path.as_path()).unwrap();
     app.on_key(key(KeyCode::Left));
-    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
+    assert_eq!(app.focus(), ControlId::OverlayList);
     assert_eq!(app.draft.overlays.len(), 1);
     assert_eq!(
         std::fs::read(app.image_info().unwrap().path.as_path()).unwrap(),
@@ -489,7 +492,9 @@ fn contextual_help_sanitizes_controls_and_bounds_scrolling() {
 
     app.on_key(key(KeyCode::F(1)));
     let help = render_app(&app, 80, 24);
-    assert!(help.contains("Flash tab"));
+    assert!(help.contains("Dashboard"));
+    assert!(help.contains("Left pane"));
+    assert!(help.contains("Right pane"));
     assert!(!help.contains("Actions list"));
     assert!(!help.contains("Refresh and unmount"));
     for _ in 0..30 {
@@ -500,10 +505,9 @@ fn contextual_help_sanitizes_controls_and_bounds_scrolling() {
     assert!(!help.contains("Actions list"));
     assert!(!help.contains("Refresh and unmount"));
     app.on_key(key(KeyCode::Esc));
-    app.on_key(key(KeyCode::Right));
     app.on_key(key(KeyCode::F(1)));
     let help = render_app(&app, 80, 24);
-    assert!(help.contains("Customise tab"));
+    assert!(help.contains("Right pane: Overlays"));
     app.on_key(key(KeyCode::Esc));
 
     // Long errors scroll only within the bound of actual result content.
@@ -517,7 +521,8 @@ fn contextual_help_sanitizes_controls_and_bounds_scrolling() {
     assert!(app.result_scroll <= 200);
     let result = render_app(&app, 80, 24);
     assert!(result.contains("Deployment failed"));
-    assert!(result.contains("[ Done ]"));
+    assert!(result.contains("Done"));
+    assert!(!result.contains("[ Done ]"));
     app.on_key(key(KeyCode::Esc));
     assert_eq!(app.screen, Screen::Main);
 }
@@ -562,7 +567,6 @@ fn media_inspector_tabs_are_read_only_and_restore_focus() {
     app.on_key(key(KeyCode::Left));
     app.on_key(key(KeyCode::Esc));
     assert!(app.modal.is_none());
-    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
     assert_eq!(app.focus(), ControlId::DeviceList);
     assert_eq!(app.device_highlight, 0);
 }
@@ -734,7 +738,8 @@ fn browser_preview_progress_and_modals_render_required_content() {
     assert!(app.ready_for_single_action());
     let text = render_app(&app, 100, 32);
     assert!(text.contains("/dev/sdc"));
-    assert!(text.contains("Writing will erase the installation on /dev/sdc."));
+    assert!(text.contains("Writing will erase"));
+    assert!(text.contains("/dev/sdc."));
     assert!(!text.contains("Type the exact device path"));
     assert!(app.arm_single_action().is_some());
     app.mark_flash_armed();
@@ -810,7 +815,7 @@ fn ascii_mode_and_small_terminals_never_panic() {
 }
 
 #[test]
-fn tab_strip_layout_and_theme_reload_preserve_state() {
+fn split_layout_buttons_and_theme_reload_preserve_state() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.set_devices(
         vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
@@ -825,43 +830,53 @@ fn tab_strip_layout_and_theme_reload_preserve_state() {
     for (width, height) in [(80, 24), (120, 40)] {
         let text = render_app(&app, width, height);
         assert_eq!(text.lines().count(), usize::from(height));
-        assert!(text.contains("Flash"));
-        assert!(text.contains("Customise"));
-        assert!(text.contains("/////"));
+        assert!(text.contains("Image"));
+        assert!(text.contains("Destination"));
+        assert!(text.contains("Overlays"));
+        assert!(text.contains("Image filesystem"));
+        assert!(text.contains("Output image"));
         assert!(text.contains("Tab focus"));
-        assert!(text.contains("←→ tabs"));
+        assert!(!text.contains("←→ tabs"));
+        assert!(!text.contains("[ Flash"));
+        assert!(!text.contains("[ Browse ]"));
         let terminal = render_terminal(&app, width, height);
-        let flash = tab_cell_style(&terminal, "Flash");
-        let customise = tab_cell_style(&terminal, "Customise");
-        assert_ne!(flash.bg, customise.bg);
-        assert!(flash.add_modifier.contains(ratatui::style::Modifier::BOLD));
-        assert!(
-            !customise
-                .add_modifier
-                .contains(ratatui::style::Modifier::BOLD)
+        let selected = label_cell_style(&terminal, "Flash to /dev/sdc");
+        assert_eq!(
+            selected.bg,
+            Some(app.theme.button_selected_bg),
+            "focused Flash uses rtop marmalade button"
         );
+        assert!(
+            selected
+                .add_modifier
+                .contains(ratatui::style::Modifier::UNDERLINED)
+        );
+        let save = label_cell_style(&terminal, "Save image");
+        assert_eq!(save.bg, Some(app.theme.button_unselected_bg));
+        let header = label_cell_style(&terminal, "Device");
+        assert_eq!(header.fg, Some(app.theme.success[2]));
+        assert!(header.add_modifier.contains(ratatui::style::Modifier::BOLD));
     }
 
-    let before = tab_cell_style(&render_terminal(&app, 80, 24), "Flash");
-    app.on_key(key(KeyCode::Right));
-    assert_eq!(app.tab, crate::tui::app::Tab::Customise);
-    let flash = tab_cell_style(&render_terminal(&app, 80, 24), "Flash");
-    let customise = tab_cell_style(&render_terminal(&app, 80, 24), "Customise");
-    assert_ne!(flash.bg, before.bg);
-    assert_ne!(flash.bg, customise.bg);
+    // Tab moves focus across the split panes and changes button selection.
+    let before = label_cell_style(&render_terminal(&app, 80, 24), "Save image");
+    app.set_focus(ControlId::AddOverlay);
+    assert_eq!(app.focus(), ControlId::AddOverlay);
+    let after = label_cell_style(&render_terminal(&app, 80, 24), "Add");
+    assert_eq!(after.bg, Some(app.theme.button_selected_bg));
+    assert_ne!(after.bg, before.bg);
+
     let state = (
-        app.tab,
         app.focus(),
         app.selected_device.clone(),
         app.preview_scroll,
         app.preview_selected,
     );
     app.theme.fg = ratatui::style::Color::Indexed(201);
-    let after = tab_cell_style(&render_terminal(&app, 80, 24), "Customise");
-    assert_ne!(after.fg, customise.fg);
+    let reloaded = render_app(&app, 80, 24);
+    assert!(reloaded.contains("Destination"));
     assert_eq!(
         (
-            app.tab,
             app.focus(),
             app.selected_device.clone(),
             app.preview_scroll,
@@ -1071,7 +1086,6 @@ fn media_inspector_files_tab_renders_backend_listing_and_preview() {
     // Closing restores focus and preserves the highlighted destination.
     app.on_key(key(KeyCode::Esc));
     assert!(app.modal.is_none());
-    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
     assert_eq!(app.focus(), ControlId::DeviceList);
     assert_eq!(app.device_highlight, 0);
     assert!(app.media_detail.is_none());
@@ -1084,4 +1098,110 @@ fn media_inspector_files_tab_renders_backend_listing_and_preview() {
                 || matches!(call, raven_flash_core::BackendCall::Details { .. })
                 || matches!(call, raven_flash_core::BackendCall::Inventory))
     );
+}
+
+#[test]
+fn split_sections_and_actions_share_alignment_columns() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.set_focus(ControlId::DeviceList);
+    app.on_key(key(KeyCode::Enter));
+    let terminal = render_terminal(&app, 120, 40);
+    let buffer = terminal.backend().buffer();
+    let row_text = |y: u16| -> String {
+        let mut line = String::new();
+        for x in buffer.area.left()..buffer.area.right() {
+            line.push_str(buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()));
+        }
+        line
+    };
+    let column_of = |needle: &str, row: &str| -> usize {
+        let cell_cols: Vec<(usize, usize)> = row
+            .char_indices()
+            .scan(0usize, |col, (byte, ch)| {
+                let start = *col;
+                *col += ch.width().unwrap_or(1);
+                Some((byte, start))
+            })
+            .collect();
+        let byte = row.find(needle).expect("needle present");
+        cell_cols
+            .into_iter()
+            .find(|(offset, _)| *offset == byte)
+            .map(|(_, col)| col)
+            .unwrap()
+    };
+    let find_row = |needle: &str| -> u16 {
+        (buffer.area.top().saturating_add(1)..buffer.area.bottom())
+            .find(|y| row_text(*y).contains(needle))
+            .expect("row present")
+    };
+
+    // Section titles align with their first content row on both panes.
+    for (title, content) in [
+        ("Image //", "ravenbsd-test.img"),
+        ("Destination ", "Device "),
+        ("Media information //", "Type"),
+        ("Overlays ", "Directory"),
+        ("Image filesystem //", "2 additions"),
+        ("Output image //", "ravenbsd-test-custom.img"),
+    ] {
+        let title_row = row_text(find_row(title));
+        let content_row = row_text(find_row(content));
+        assert_eq!(
+            column_of(title, &title_row),
+            column_of(content, &content_row),
+            "misaligned section {title:?} / {content:?}"
+        );
+    }
+
+    // Focused and unfocused action buttons use the same rtop style and end
+    // at the right content edge of their respective panes.
+    let flash_row = row_text(find_row("Flash to /dev/sdc"));
+    let save_row = row_text(find_row("Save image"));
+    let flash_col = column_of("Flash to /dev/sdc", &flash_row) as u16;
+    let save_col = column_of("Save image", &save_row) as u16;
+    let button_right = |row_y: u16, label_col: u16, label: &str| -> u16 {
+        let label_end = label_col + label.width() as u16;
+        let mut right = label_end;
+        while right < buffer.area.right()
+            && buffer
+                .cell((right, row_y))
+                .is_some_and(|cell| cell.bg != app.theme.surface)
+        {
+            right += 1;
+        }
+        right
+    };
+    let left_action_y = find_row("Flash to /dev/sdc");
+    let right_action_y = find_row("Save image");
+    let left_end = button_right(left_action_y, flash_col, "Flash to /dev/sdc");
+    let right_end = button_right(right_action_y, save_col, "Save image");
+    assert!(
+        buffer
+            .cell((left_end, left_action_y))
+            .is_some_and(|cell| cell.symbol() != " " || cell.bg == app.theme.surface),
+        "flash action must align to the content gutter"
+    );
+    assert!(
+        buffer
+            .cell((right_end, right_action_y))
+            .is_some_and(|cell| cell.symbol() != " " || cell.bg == app.theme.surface),
+        "save action must align to the content gutter"
+    );
+    for (label, y, col, end) in [
+        ("Flash to /dev/sdc", left_action_y, flash_col, left_end),
+        ("Save image", right_action_y, save_col, right_end),
+    ] {
+        for x in col..end {
+            let cell = buffer.cell((x, y)).unwrap();
+            assert_ne!(
+                cell.bg, app.theme.surface,
+                "{label} at x={x} must have solid button background"
+            );
+        }
+    }
 }

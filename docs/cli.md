@@ -106,15 +106,17 @@ Cancellation/interruption never publishes a partial image as successful.
 
 ## TUI controls
 
-Raven Flash has two Glamour tabs: **Flash** and **Customise**. Startup focuses
-Browse on the Image section. The Image browser lists recent images and the
-current directory, hides sidecars, and remembers independent image, overlay
-and output directories. Discovery is automatic and passive; there is no manual
-refresh key or button. At startup a newest local SDK copy is shown in the Image
-section and can be reopened with `s`.
+Raven Flash uses a split Glamour dashboard: the **Flash** pane on the left and
+the **Customise** pane on the right are both visible at once, separated by a
+vertical divider. Startup focuses the Browse button on the Image section. The
+Image browser lists recent images and the current directory, hides sidecars,
+and remembers independent image, overlay and output directories. Discovery is
+automatic and passive; there is no manual refresh key or button. At startup a
+newest local SDK copy is shown in the Image section and can be reopened with
+`s`. On narrow terminals the two panes stack vertically.
 
-On **Flash**, Tab moves between Browse, Destination and the path-labelled Flash
-control. Arrow keys preview the highlighted destination without selecting it;
+In the **Flash** pane, Tab moves between Browse, Destination and the
+path-labelled Flash control. Arrow keys preview the highlighted destination without selecting it;
 Enter explicitly selects one destination and focuses Flash when the image and
 capacity are ready. The warning and exact device path are shown together. On
 the focused Flash action, a single fresh Enter is observed directly by the
@@ -127,8 +129,10 @@ result screen offers Done, Flash another or Quit. Flash another keeps the
 verified image, clears the destination and requires a fresh explicit selection.
 Save-only results report the saved location and never show card-removal advice.
 
-On **Customise**, ordered overlays can be added, removed and reordered from the
-active Tab focus. Saving publishes a new non-colliding output name such as
+In the **Customise** pane, ordered overlays can be added, removed and reordered
+from the active Tab focus; View/Change and Save actions use the same solid
+marmalade/rtop button style as the modal Yes/No controls. Saving publishes a new
+non-colliding output name such as
 `demo-custom.img` or `demo-custom-2.img`, verifies the bytes and sidecars, clears
 only the applied draft and selects the copy on Flash without replaying overlays.
 `f` opens the effective image filesystem popup (`Del` stages reversible
@@ -141,8 +145,7 @@ select an entry, Enter opens a directory or bounded file preview, Backspace
 returns to the parent/listing, and `[`/`]` switches partitions for the captured
 snapshot without mounting media.
 
-- `Tab` / `Shift+Tab` — move focus between visible controls on the active tab.
-- `Left` / `Right` — switch between Flash and Customise tabs outside editors.
+- `Tab` / `Shift+Tab` — move focus across the visible controls in both panes.
 - `Arrow keys` — navigate lists, cards and scrollable details.
 - `Enter` — activate the focused control; on Destination it explicitly selects
   one card (there is no default selection).

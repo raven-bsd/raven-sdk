@@ -2,30 +2,17 @@
 // Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
 
 //! Shared Glamour window chrome and responsive regions.
-//!
-//! Pinned `ratatui-glamour` 0.9.0 supplies the tab strip through
-//! `surface::render_classic_tabs_row`; there is no stateful Tabs model, so the
-//! application owns the active-tab state and Glamour renders the tabs.
 
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Modifier, Style},
-};
-use ratatui_glamour::surface::render_classic_tabs_row;
-
-use super::app::{App, Tab};
+use ratatui::layout::Rect;
 
 /// Calculated regions of the dashboard window in cell coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowLayout {
     /// Outer title row.
     pub header: Rect,
-    /// Persistent Glamour tab row, when the screen has tabs.
-    pub tabs: Option<Rect>,
     /// Main useful content region.
     pub content: Rect,
-    /// Reserved action/warning row, when available.
+    /// Reserved full-screen action/warning row, when available.
     pub action: Option<Rect>,
     /// Reserved transient notice row, when a notice is present.
     pub notice: Option<Rect>,
@@ -35,34 +22,13 @@ pub struct WindowLayout {
 
 impl WindowLayout {
     /// Partition the canvas and its inner body without underflow at any size.
-    pub fn new(
-        canvas: Rect,
-        body: Rect,
-        show_tabs: bool,
-        show_action: bool,
-        show_notice: bool,
-    ) -> Self {
+    pub fn new(canvas: Rect, body: Rect, show_action: bool, show_notice: bool) -> Self {
         let header = Rect {
             height: canvas.height.min(1),
             ..canvas
         };
-        let mut y = body.y;
+        let y = body.y;
         let mut remaining = body.height;
-
-        let tabs = if show_tabs && remaining > 0 {
-            let height = remaining.min(3);
-            let row = Rect {
-                x: body.x,
-                y,
-                width: body.width,
-                height,
-            };
-            y = y.saturating_add(height);
-            remaining -= height;
-            Some(row)
-        } else {
-            None
-        };
 
         let footer = if remaining > 0 {
             let row = Rect {
@@ -116,41 +82,12 @@ impl WindowLayout {
         };
         Self {
             header,
-            tabs,
             content,
             action,
             notice,
             footer,
         }
     }
-}
-
-/// Render the persistent tabs with Glamour's classic tabs row.
-pub fn render_tab_strip(buf: &mut Buffer, area: Rect, app: &App) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let theme = app.theme;
-    let labels = ["Flash", "Customise"];
-    let active = match app.tab {
-        Tab::Flash => 0,
-        Tab::Customise => 1,
-    };
-    let border_style = Style::new().fg(theme.processing[2]).bg(theme.surface);
-    let active_label_style = Style::new()
-        .fg(theme.fg)
-        .bg(theme.selected)
-        .add_modifier(Modifier::BOLD);
-    let inactive_label_style = Style::new().fg(theme.muted).bg(theme.surface);
-    render_classic_tabs_row(
-        buf,
-        area,
-        &labels,
-        active,
-        border_style,
-        active_label_style,
-        inactive_label_style,
-    );
 }
 
 #[cfg(test)]
@@ -168,7 +105,7 @@ mod tests {
                     width.saturating_sub(2),
                     height.saturating_sub(2),
                 );
-                let layout = WindowLayout::new(canvas, inner, true, true, true);
+                let layout = WindowLayout::new(canvas, inner, true, true);
                 assert!(layout.content.x >= inner.x);
                 assert!(layout.content.y >= inner.y);
                 assert!(layout.content.bottom() <= inner.bottom());

@@ -121,7 +121,7 @@ pub(super) fn render_popup(buf: &mut Buffer, canvas: Rect, app: &App) {
             .collect();
         let selected = app.preview_selected;
         let header_style = Style::new()
-            .fg(theme.highlight)
+            .fg(theme.success[2])
             .add_modifier(Modifier::BOLD);
         let selected_style = Style::new().fg(theme.fg).bg(theme.selected);
         let normal = Style::new().fg(theme.fg);

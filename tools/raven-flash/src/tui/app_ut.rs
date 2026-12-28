@@ -63,13 +63,12 @@ fn automatic_inventory_updates_preserve_only_matching_explicit_selection() {
     assert_eq!(app.selected_device, Some(card.clone()));
     assert_eq!(app.focus(), ControlId::DeviceList);
 
-    // Reordering keeps identity, and background updates never move focus/tab.
-    app.select_tab(Tab::Customise);
+    // Reordering keeps identity, and background updates never move focus.
+    app.set_focus(ControlId::OverlayList);
     app.set_devices(vec![other.clone(), card.clone()], None);
     assert_eq!(app.selected_device, Some(card.clone()));
     assert_eq!(app.device_highlight, 1);
-    assert_eq!(app.tab, Tab::Customise);
-    assert_eq!(app.focus(), ControlId::BrowseImage);
+    assert_eq!(app.focus(), ControlId::OverlayList);
 
     app.set_devices(vec![other.clone()], None);
     assert!(app.selected_device.is_none());
@@ -435,7 +434,6 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.selected_device, Some(devices[0].clone()));
-    assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::Flash);
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Down);
@@ -504,7 +502,6 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     assert!(!lines.contains("Remove the card"));
     assert_eq!(app.image_info().unwrap().path, saved);
     assert!(app.direct_custom());
-    assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::DeviceList);
     assert_eq!(app.selected_device, None);
     assert!(app.draft.overlays.is_empty() && app.draft.plan.is_none());
@@ -532,7 +529,6 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     );
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::Flash);
     assert!(app.ready_for_single_action());
     assert_eq!(app.arm_single_action().unwrap().path, "/dev/sdc");
@@ -930,30 +926,38 @@ fn output_location_can_be_edited_or_cleared() {
 }
 
 #[test]
-fn tabs_keep_independent_focus_and_start_on_browse() {
+fn split_focus_cycles_both_panes_without_tab_switching() {
     let mut app = base_app();
-    assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::BrowseImage);
 
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.focus(), ControlId::DeviceList);
-
-    app.set_focus(ControlId::Flash);
-    assert_eq!(app.tab, Tab::Flash);
-    press(&mut app, KeyCode::Right);
-    assert_eq!(app.tab, Tab::Customise);
-    assert_eq!(app.focus(), ControlId::BrowseImage);
-
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus(), ControlId::Flash);
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.focus(), ControlId::OverlayList);
-    press(&mut app, KeyCode::Left);
-    assert_eq!(app.tab, Tab::Flash);
-    assert_eq!(app.focus(), ControlId::Flash);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus(), ControlId::AddOverlay);
+
+    app.set_focus(ControlId::Flash);
     press(&mut app, KeyCode::Right);
-    assert_eq!(app.tab, Tab::Customise);
+    assert_eq!(
+        app.focus(),
+        ControlId::Flash,
+        "Right no longer switches panes"
+    );
+    press(&mut app, KeyCode::Left);
+    assert_eq!(
+        app.focus(),
+        ControlId::Flash,
+        "Left no longer switches panes"
+    );
+    press(&mut app, KeyCode::Tab);
     assert_eq!(app.focus(), ControlId::OverlayList);
     press(&mut app, KeyCode::BackTab);
-    assert_eq!(app.focus(), ControlId::BrowseImage);
+    assert_eq!(app.focus(), ControlId::Flash);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.focus(), ControlId::DeviceList);
 
     // The browser popup owns Left/Right and Tab until it closes.
     app.set_focus(ControlId::Output);
@@ -961,7 +965,6 @@ fn tabs_keep_independent_focus_and_start_on_browse() {
     assert_eq!(app.screen, Screen::Browser);
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Tab);
-    assert_eq!(app.tab, Tab::Customise);
     assert_eq!(app.focus(), ControlId::Output);
     assert_eq!(app.screen, Screen::Browser);
     press(&mut app, KeyCode::Esc);
@@ -1313,7 +1316,6 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     assert_eq!(app.result_choice, ResultChoice::FlashAnother);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Main);
-    assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::DeviceList);
     assert!(app.selected_device.is_none());
     assert_eq!(
@@ -1664,7 +1666,6 @@ fn full_simulated_workflow_is_mock_only_and_resets_destination() {
     press(&mut app, KeyCode::Left);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Main);
-    assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::DeviceList);
     assert!(app.selected_device.is_none());
     assert!(app.take_worker_request().is_none());
@@ -1817,7 +1818,6 @@ fn draft_edits_are_separate_from_loaded_image_and_deployment() {
         "draft-only.img"
     );
     assert_eq!(app.screen, Screen::Main);
-    assert_eq!(app.tab, Tab::Flash);
     assert!(app.progress.is_none());
     assert!(app.pending_worker.is_none());
     assert!(app.take_worker_request().is_none());

@@ -40,28 +40,6 @@ pub enum Screen {
     Result,
 }
 
-/// Persistent top-level tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    /// Flash an existing verified image.
-    Flash,
-    /// Edit an ordered overlay draft and save a copy.
-    Customise,
-}
-
-impl Tab {
-    fn next(self) -> Self {
-        match self {
-            Self::Flash => Self::Customise,
-            Self::Customise => Self::Flash,
-        }
-    }
-
-    fn previous(self) -> Self {
-        self.next()
-    }
-}
-
 /// Focusable control, identified by meaning rather than list offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlId {
@@ -89,7 +67,7 @@ pub enum ControlId {
     Save,
 }
 
-/// Edits staged in the Customise tab, separate from the loaded image.
+/// Edits staged in the Customise panel, separate from the loaded image.
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     /// Ordered overlay directories.
@@ -551,12 +529,8 @@ pub struct App {
     pub selected_device: Option<Device>,
     /// Device discovery note/error.
     pub devices_note: Option<String>,
-    /// Active top-level tab.
-    pub tab: Tab,
-    /// Remembered focus on the Flash tab.
-    flash_focus: ControlId,
-    /// Remembered focus on the Customise tab.
-    customise_focus: ControlId,
+    /// Focused control across the split Flash and Customise panels.
+    focus: ControlId,
     /// Transient notice line.
     pub notice: Option<String>,
     /// Active browser.
@@ -686,9 +660,7 @@ impl App {
             device_highlight: 0,
             selected_device: None,
             devices_note: None,
-            tab: Tab::Flash,
-            flash_focus: ControlId::BrowseImage,
-            customise_focus: ControlId::BrowseImage,
+            focus: ControlId::BrowseImage,
             notice: None,
             browser: None,
             preview_selected: 0,
@@ -733,106 +705,64 @@ impl App {
         self.loaded_image.as_ref().map(|opened| &opened.info)
     }
 
-    /// Currently focused control on the active tab.
+    /// Currently focused control across the split dashboard.
     pub fn focus(&self) -> ControlId {
-        match self.tab {
-            Tab::Flash => self.flash_focus,
-            Tab::Customise => self.customise_focus,
-        }
+        self.focus
     }
 
-    /// Visible controls for a tab in keyboard traversal order.
-    pub fn visible_controls(&self, tab: Tab) -> Vec<ControlId> {
-        match tab {
-            Tab::Flash => vec![
-                ControlId::BrowseImage,
-                ControlId::DeviceList,
-                ControlId::Flash,
-            ],
-            Tab::Customise => vec![
-                ControlId::BrowseImage,
-                ControlId::OverlayList,
-                ControlId::AddOverlay,
-                ControlId::RemoveOverlay,
-                ControlId::MoveOverlayUp,
-                ControlId::MoveOverlayDown,
-                ControlId::Preview,
-                ControlId::Output,
-                ControlId::Save,
-            ],
-        }
-    }
-
-    fn assign_focus(&mut self, tab: Tab, control: ControlId) {
-        match tab {
-            Tab::Flash => self.flash_focus = control,
-            Tab::Customise => self.customise_focus = control,
-        }
+    /// Visible controls in keyboard traversal order.
+    pub fn visible_controls(&self) -> Vec<ControlId> {
+        vec![
+            ControlId::BrowseImage,
+            ControlId::DeviceList,
+            ControlId::Flash,
+            ControlId::OverlayList,
+            ControlId::AddOverlay,
+            ControlId::RemoveOverlay,
+            ControlId::MoveOverlayUp,
+            ControlId::MoveOverlayDown,
+            ControlId::Preview,
+            ControlId::Output,
+            ControlId::Save,
+        ]
     }
 
     fn normalize_focus(&mut self) {
-        let controls = self.visible_controls(self.tab);
-        if controls.contains(&self.focus()) {
-            return;
+        if !self.visible_controls().contains(&self.focus) {
+            self.focus = ControlId::BrowseImage;
         }
-        let replacement = if controls.contains(&ControlId::BrowseImage) {
-            ControlId::BrowseImage
-        } else {
-            controls.first().copied().unwrap_or(ControlId::BrowseImage)
-        };
-        let tab = self.tab;
-        self.assign_focus(tab, replacement);
     }
 
-    /// Switch to a tab and restore its own remembered focus.
-    pub fn select_tab(&mut self, tab: Tab) {
-        if self.tab != tab {
-            self.pending_flash_intent = None;
-            self.flash_armed = false;
-            self.single_action_suppressed = false;
-        }
-        self.tab = tab;
-        self.normalize_focus();
-    }
-
-    /// Focus a control, switching tabs when necessary.
+    /// Focus one visible control without any tab switching.
     pub fn set_focus(&mut self, control: ControlId) {
         self.normalize_focus();
-        if self.focus() != control {
+        if self.focus != control {
             self.pending_flash_intent = None;
             self.flash_armed = false;
             self.single_action_suppressed = false;
         }
-        if self.visible_controls(self.tab).contains(&control) {
-            let tab = self.tab;
-            self.assign_focus(tab, control);
-            return;
-        }
-        let other = self.tab.next();
-        if self.visible_controls(other).contains(&control) {
-            self.tab = other;
-            self.assign_focus(other, control);
-            self.normalize_focus();
+        if self.visible_controls().contains(&control) {
+            self.focus = control;
         }
     }
 
     fn cycle_focus(&mut self, forward: bool) {
         self.normalize_focus();
-        let controls = self.visible_controls(self.tab);
+        let controls = self.visible_controls();
         if controls.is_empty() {
             return;
         }
         let index = controls
             .iter()
-            .position(|control| *control == self.focus())
+            .position(|control| *control == self.focus)
             .unwrap_or(0);
         let next = if forward {
             (index + 1) % controls.len()
         } else {
             (index + controls.len() - 1) % controls.len()
         };
-        let tab = self.tab;
-        self.assign_focus(tab, controls[next]);
+        let next_control = controls[next];
+        self.set_focus(next_control);
     }
 
     /// Current browser, if active.
@@ -1082,7 +1012,6 @@ impl App {
                     self.draft.overlays.clear();
                     self.draft.selected_overlay = 0;
                     self.set_image(opened);
-                    self.tab = Tab::Flash;
                     self.set_focus(ControlId::DeviceList);
                     self.notice =
                         Some("Saved copy selected. Choose a card, then choose Flash.".into());
@@ -1920,7 +1849,6 @@ impl App {
                     .iter()
                     .any(|action| action.id == ActionId::Flash && action.enabled)
                 {
-                    self.select_tab(Tab::Flash);
                     self.set_focus(ControlId::Flash);
                 }
             }
@@ -1990,7 +1918,6 @@ impl App {
     pub(super) fn card_session_failed(&mut self, reason: String) {
         self.pending_flash_intent = None;
         self.set_devices(Vec::new(), None);
-        self.tab = Tab::Flash;
         self.set_focus(ControlId::DeviceList);
         self.result_scroll = 0;
         self.modal = Some(Modal::Result {
@@ -2018,7 +1945,6 @@ impl App {
         if self.single_action_suppressed
             || self.flash_armed
             || self.screen != Screen::Main
-            || self.tab != Tab::Flash
             || self.focus() != ControlId::Flash
             || self.modal.is_some()
             || self.progress.is_some()
@@ -2176,7 +2102,6 @@ impl App {
                 Vec::new(),
                 Some("Choose a destination card before flashing again.".into()),
             );
-            self.tab = Tab::Flash;
             self.set_focus(ControlId::DeviceList);
         }
         self.result_scroll = 0;
@@ -2232,7 +2157,6 @@ impl App {
                             } else {
                                 self.recompute_plan();
                             }
-                            self.tab = Tab::Flash;
                             let ready = self
                                 .actions()
                                 .iter()
@@ -2248,7 +2172,7 @@ impl App {
                             ));
                             lines.push(format!("Location: {}", path.display()));
                             lines.push(
-                                "No card was written. The verified copy is selected on the Flash tab."
+                                "No card was written. The verified copy is selected in the Flash pane."
                                     .into(),
                             );
                             self.show_result(ResultState {
@@ -2279,7 +2203,6 @@ impl App {
                             return;
                         }
                         Err(error) => {
-                            self.tab = Tab::Customise;
                             self.set_focus(ControlId::Save);
                             lines.push(format!("Published image verification failed: {error}"));
                             lines.push(String::new());
@@ -2396,7 +2319,6 @@ impl App {
                     },
                 ];
                 if !request.flash {
-                    self.tab = Tab::Customise;
                     self.set_focus(ControlId::Save);
                 }
                 let destination = request.device.as_ref().map(|device| {
@@ -2472,7 +2394,6 @@ impl App {
         self.cancel_flag = None;
         self.modal = None;
         self.selected_device = None;
-        self.tab = Tab::Flash;
         self.set_focus(ControlId::DeviceList);
         self.screen = Screen::Main;
         self.notice = Some("Choose a destination card before flashing again.".into());
@@ -3621,14 +3542,6 @@ impl App {
     fn handle_main_key(&mut self, key: KeyEvent) {
         self.normalize_focus();
         match key.code {
-            KeyCode::Left => {
-                self.select_tab(self.tab.previous());
-                self.notice = None;
-            }
-            KeyCode::Right => {
-                self.select_tab(self.tab.next());
-                self.notice = None;
-            }
             KeyCode::Char('s') if self.saved_copy.is_some() => self.use_saved_copy(),
             KeyCode::Char('q') => {
                 self.modal = Some(Modal::Quit { choice: YesNo::No });
@@ -3636,10 +3549,10 @@ impl App {
             KeyCode::Char('v') => {
                 self.modal = Some(Modal::Diagnostics { scroll: 0 });
             }
-            KeyCode::Char('d') if self.tab == Tab::Customise => self.open_changes(),
-            KeyCode::Char('f') if self.tab == Tab::Customise => self.open_filesystem(),
+            KeyCode::Char('d') => self.open_changes(),
+            KeyCode::Char('f') => self.open_filesystem(),
             KeyCode::Char('i') => {
-                if self.tab == Tab::Flash && self.focus() == ControlId::DeviceList {
+                if self.focus() == ControlId::DeviceList {
                     self.open_media_inspector();
                 } else {
                     self.modal = Some(Modal::ImageInfo { scroll: 0 });

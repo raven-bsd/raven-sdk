@@ -17,7 +17,9 @@ use raven_flash_core::human_bytes;
 
 use super::app::{App, ResultChoice};
 use super::progress::format_duration;
-use super::render::{fill_row, glyph, inset, put, sanitize_controls, section_rule, wrap_result};
+use super::render::{
+    draw_right_buttons, fill_row, glyph, inset, put, sanitize_controls, section_rule, wrap_result,
+};
 
 pub(super) fn render(buf: &mut Buffer, area: Rect, action: Option<Rect>, app: &App) {
     let Some(result) = app.result.as_ref() else {
@@ -278,6 +280,10 @@ fn render_action(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     fill_row(buf, area, area.y, Style::new().bg(theme.surface));
+    let content = inset(area);
+    if content.width == 0 {
+        return;
+    }
     let status = if !result.success {
         if result
             .lines
@@ -297,11 +303,34 @@ fn render_action(buf: &mut Buffer, area: Rect, app: &App) {
     } else {
         "Enter Done   Esc Back   q Quit"
     };
+    let buttons: Vec<(&str, bool, bool)> = if result.success && result.flashed {
+        vec![
+            (
+                "Flash another",
+                app.result_choice == ResultChoice::FlashAnother,
+                true,
+            ),
+            ("Done", app.result_choice == ResultChoice::Done, true),
+        ]
+    } else {
+        vec![("Done", true, true)]
+    };
+    let start = draw_right_buttons(
+        buf,
+        Rect {
+            x: content.x,
+            y: area.y,
+            width: content.width,
+            height: 1,
+        },
+        app,
+        &buttons,
+    );
     put(
         buf,
-        area.x.saturating_add(1),
+        content.x,
         area.y,
-        area.width.saturating_sub(2),
+        start.saturating_sub(content.x).saturating_sub(2),
         status,
         Style::new().fg(if result.safe_removal {
             theme.success[1]
@@ -309,48 +338,4 @@ fn render_action(buf: &mut Buffer, area: Rect, app: &App) {
             theme.muted
         }),
     );
-    let choices: Vec<(&str, bool)> = if result.success && result.flashed {
-        vec![
-            (
-                "[ Flash another ]",
-                app.result_choice == ResultChoice::FlashAnother,
-            ),
-            ("[ Done ]", app.result_choice == ResultChoice::Done),
-        ]
-    } else {
-        vec![("[ Done ]", true)]
-    };
-    let total_width: u16 = choices
-        .iter()
-        .map(|(label, _)| label.len() as u16 + 2)
-        .sum();
-    let selected_style = Style::new()
-        .fg(theme.fg)
-        .bg(theme.selected)
-        .add_modifier(Modifier::BOLD);
-    let normal_style = Style::new().fg(theme.fg);
-    let labels: Vec<String> = choices
-        .iter()
-        .map(|(label, _)| (*label).to_owned())
-        .collect();
-    let selected: Vec<bool> = choices.iter().map(|(_, selected)| *selected).collect();
-    let mut x = area
-        .right()
-        .saturating_sub(total_width.saturating_add(1))
-        .max(area.x);
-    for (label, is_selected) in labels.iter().zip(selected) {
-        put(
-            buf,
-            x,
-            area.y,
-            total_width,
-            label,
-            if is_selected {
-                selected_style
-            } else {
-                normal_style
-            },
-        );
-        x = x.saturating_add(label.len() as u16 + 2);
-    }
 }

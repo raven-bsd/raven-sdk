@@ -43,7 +43,7 @@ raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay examples/overlay
 
 Preview the changes, set a new output path such as `demo.img`, and save the
 verified image. The original image and sidecars stay unchanged. The verified
-copy is selected automatically on the **Flash** tab and already includes the
+copy is selected automatically in the **Flash** pane and already includes the
 overlay. On a later launch, look for `[Custom]` in the image browser. Select the
 SD card and press the displayed Flash action once; a fresh warning with the
 exact path is shown and the privileged helper independently observes that

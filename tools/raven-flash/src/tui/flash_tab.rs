@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
 
-//! Flash tab: image summary, eligible destination table and the single action.
+//! Flash pane: image summary, eligible destination table and the single action.
 //!
 //! Lists and key/value details are rendered with `ratatui-glamour` table and
 //! rule primitives. Only thin action-bar text uses the shared shell helpers.
@@ -17,24 +17,19 @@ use ratatui_glamour::{
     table::{HEADER_ROW, Table},
 };
 use raven_flash_core::human_bytes;
-use unicode_width::UnicodeWidthStr;
 
 use super::app::{ActionId, App, ControlId};
 use super::render::{
-    decimal_gb, fill_row, glyph, inset, path_tail, put, sanitize_controls, section_rule,
-    shorten_suffix,
+    decimal_gb, draw_right_buttons, fill_row, glyph, inset, path_tail, put, sanitize_controls,
+    section_rule, shorten_suffix, truncate_text, wrap_words,
 };
 
 pub(super) fn render(buf: &mut Buffer, area: Rect, action: Option<Rect>, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let compact = area.width < 60 || area.height < 17;
-    let image_height = if compact {
-        4.min(area.height)
-    } else {
-        5.min(area.height)
-    };
+    let compact = area.width < 52 || area.height < 17;
+    let image_height = 5.min(area.height);
     let image_area = Rect {
         height: image_height,
         ..area
@@ -48,13 +43,28 @@ pub(super) fn render(buf: &mut Buffer, area: Rect, action: Option<Rect>, app: &A
     };
     if rest.height > 0 {
         let max_dest = usize::from(rest.height).max(1);
-        let desired_dest = app.devices.len().saturating_add(2).clamp(1, max_dest) as u16;
+        let minimum_dest = if app.devices.is_empty() {
+            let width = usize::from(rest.width.saturating_sub(2).max(1));
+            let hint =
+                wrap_words(&["Insert an SD card or USB flash drive.".to_owned()], width).len();
+            let note = app.devices_note.as_deref().map_or(0, |note| {
+                let raw: Vec<String> = note.lines().map(str::to_owned).collect();
+                wrap_words(&raw, width).len()
+            });
+            1usize.saturating_add(hint).saturating_add(note)
+        } else {
+            0
+        };
+        let desired_dest = app
+            .devices
+            .len()
+            .saturating_add(2)
+            .max(minimum_dest)
+            .clamp(1, max_dest) as u16;
         let dest_height = if compact {
             desired_dest.min(rest.height)
         } else {
-            desired_dest
-                .max((rest.height * 3 / 5).min(8))
-                .min(rest.height)
+            desired_dest.max(4).min(rest.height)
         };
         let dest_area = Rect {
             height: dest_height,
@@ -83,35 +93,36 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let width = content.width;
     let y = content.y;
-    let browse = "[ Browse ]";
-    let browse_width = browse.width() as u16;
-    let browse_style = if app.focus() == ControlId::BrowseImage {
-        Style::new()
-            .fg(theme.fg)
-            .bg(theme.selected)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().fg(theme.highlight)
-    };
-    let browse_x = content.right().saturating_sub(browse_width).max(content.x);
     if let Some(path) = app.pending_image_path() {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let name = shorten_suffix(&name, usize::from(width.saturating_sub(browse_width + 2)));
+        let browse_row = Rect {
+            x: content.x,
+            y,
+            width,
+            height: 1,
+        };
+        let browse_x = draw_right_buttons(
+            buf,
+            browse_row,
+            app,
+            &[("Browse", app.focus() == ControlId::BrowseImage, true)],
+        );
+        let available = browse_x.saturating_sub(content.x).saturating_sub(1);
+        let name = shorten_suffix(&name, usize::from(available));
         let text = format!("Verifying {name}...");
         put(
             buf,
             content.x,
             y,
-            width.saturating_sub(browse_width + 1),
+            available,
             &text,
             Style::new()
                 .fg(theme.highlight)
                 .add_modifier(Modifier::BOLD),
         );
-        put(buf, browse_x, y, browse_width, browse, browse_style);
         if y + 1 < content.bottom() {
             put(
                 buf,
@@ -130,22 +141,28 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| info.path.display().to_string());
-        let name = shorten_suffix(&name, usize::from(width.saturating_sub(browse_width + 2)));
-        let row_style = if app.focus() == ControlId::BrowseImage {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else {
-            Style::new().fg(theme.fg)
+        let browse_row = Rect {
+            x: content.x,
+            y,
+            width,
+            height: 1,
         };
-        fill_row(buf, content, y, row_style);
+        let browse_x = draw_right_buttons(
+            buf,
+            browse_row,
+            app,
+            &[("Browse", app.focus() == ControlId::BrowseImage, true)],
+        );
+        let available = browse_x.saturating_sub(content.x).saturating_sub(1);
+        let name = shorten_suffix(&name, usize::from(available));
         put(
             buf,
             content.x,
             y,
-            width.saturating_sub(browse_width + 1),
+            available,
             &name,
-            row_style,
+            Style::new().fg(theme.fg),
         );
-        put(buf, browse_x, y, browse_width, browse, browse_style);
         if y + 1 < content.bottom() {
             let folder = info
                 .path
@@ -170,23 +187,11 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
                     .and_then(|plan| plan.target_arch.map(|arch| arch.label().to_owned()))
                     .unwrap_or_else(|| "Unknown".into())
             });
-            let kind = if info.verification.developer_modified {
-                "Customised · Flash as-is"
-            } else if info.verification.official_metadata {
-                "Official"
-            } else {
-                info.verification.classification()
-            };
-            let verified = if info.verification.deployable() {
-                glyph(app.ascii, "✓ Verified", "OK verified")
-            } else {
-                glyph(app.ascii, "✗ Blocked", "Blocked")
-            };
             let mut parts = vec![format!(
                 "RavenBSD {}",
                 info.os_version.as_deref().unwrap_or("?")
             )];
-            if width >= 110 {
+            if width >= 70 {
                 if let Some(profile) = info.profile.as_deref() {
                     parts.push(profile.to_owned());
                 }
@@ -200,34 +205,61 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
                 parts.push(arch);
             }
             parts.push(human_bytes(info.size));
-            parts.push(kind.to_owned());
-            parts.push(verified.to_owned());
             let meta = parts.join(" · ");
+            put(
+                buf,
+                content.x,
+                y + 2,
+                width,
+                &meta,
+                Style::new().fg(theme.fg),
+            );
+        }
+        if y + 3 < content.bottom() {
+            let kind = if info.verification.developer_modified {
+                "Customised · Flash as-is"
+            } else if info.verification.official_metadata {
+                "Official"
+            } else {
+                info.verification.classification()
+            };
+            let verified = if info.verification.deployable() {
+                glyph(app.ascii, "✓ Verified", "OK verified")
+            } else {
+                glyph(app.ascii, "✗ Blocked", "Blocked")
+            };
+            let status = format!("{kind} · {verified}");
             let color = if info.verification.deployable() {
                 theme.success[1]
             } else {
                 theme.error[1]
             };
-            put(buf, content.x, y + 2, width, &meta, Style::new().fg(color));
-        }
-        if y + 3 < content.bottom() && !info.verification.deployable() {
-            let reason = info
-                .verification
-                .deployment_blocker()
-                .unwrap_or_else(|| "image is not deployable".into());
             put(
                 buf,
                 content.x,
                 y + 3,
                 width,
-                &reason,
-                Style::new().fg(theme.error[1]),
+                &status,
+                Style::new().fg(color),
             );
         }
     } else {
+        let browse_row = Rect {
+            x: content.x,
+            y,
+            width,
+            height: 1,
+        };
+        let browse_x = draw_right_buttons(
+            buf,
+            browse_row,
+            app,
+            &[("Browse", app.focus() == ControlId::BrowseImage, true)],
+        );
+        let available = browse_x.saturating_sub(content.x).saturating_sub(1);
         let (title, style) = if let Some(error) = &app.image_error {
             (
-                shorten_suffix(error, usize::from(width.saturating_sub(browse_width + 2))),
+                shorten_suffix(error, usize::from(available)),
                 Style::new().fg(theme.error[1]),
             )
         } else if let Some((path, _)) = &app.saved_copy {
@@ -236,21 +268,13 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             (
-                shorten_suffix(&name, usize::from(width.saturating_sub(browse_width + 2))),
+                shorten_suffix(&name, usize::from(available)),
                 Style::new().fg(theme.highlight),
             )
         } else {
             ("No image loaded.".to_owned(), Style::new().fg(theme.muted))
         };
-        put(
-            buf,
-            content.x,
-            y,
-            width.saturating_sub(browse_width + 1),
-            &title,
-            style,
-        );
-        put(buf, browse_x, y, browse_width, browse, browse_style);
+        put(buf, content.x, y, available, &title, style);
         if y + 1 < content.bottom() {
             let hint = if let Some((path, _)) = &app.saved_copy {
                 path.parent()
@@ -274,7 +298,7 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
                 content.x,
                 y + 2,
                 width,
-                "Press Enter to browse. s: verify and open latest saved copy.",
+                "Enter: browse. s: open latest saved copy.",
                 Style::new().fg(theme.muted),
             );
         }
@@ -294,27 +318,34 @@ fn render_destinations(buf: &mut Buffer, area: Rect, app: &App) {
     }
     if app.devices.is_empty() {
         let hint = "Insert an SD card or USB flash drive.";
-        put(
-            buf,
-            body.x,
-            body.y,
-            body.width,
-            hint,
-            Style::new().fg(theme.muted),
-        );
+        let hint_lines = wrap_words(&[hint.to_owned()], usize::from(body.width.max(1)));
+        for (index, line) in hint_lines.iter().take(usize::from(body.height)).enumerate() {
+            put(
+                buf,
+                body.x,
+                body.y.saturating_add(index as u16),
+                body.width,
+                line,
+                Style::new().fg(theme.muted),
+            );
+        }
         if let Some(note) = &app.devices_note
-            && body.height > 1
+            && body.height > hint_lines.len().min(usize::from(body.height)) as u16
         {
-            let lines: Vec<&str> = note.lines().collect();
+            let note_y = body
+                .y
+                .saturating_add(hint_lines.len().min(usize::from(body.height)) as u16);
+            let raw: Vec<String> = note.lines().map(str::to_owned).collect();
+            let lines = wrap_words(&raw, usize::from(body.width.max(1)));
             for (index, line) in lines
                 .iter()
-                .take(usize::from(body.height.saturating_sub(1)))
+                .take(usize::from(body.bottom().saturating_sub(note_y)))
                 .enumerate()
             {
                 put(
                     buf,
                     body.x,
-                    body.y + 1 + index as u16,
+                    note_y.saturating_add(index as u16),
                     body.width,
                     line,
                     Style::new().fg(theme.muted),
@@ -370,52 +401,133 @@ fn render_destinations(buf: &mut Buffer, area: Rect, app: &App) {
     let focus_device = app.focus() == ControlId::DeviceList;
     let highlight = app.device_highlight;
     let header_style = Style::new()
-        .fg(theme.highlight)
+        .fg(theme.success[2])
         .add_modifier(Modifier::BOLD);
     let selected_style = Style::new().fg(theme.fg).bg(theme.selected);
     let explicit_style = Style::new().fg(theme.success[1]);
     let normal_style = Style::new().fg(theme.fg);
     let muted_style = Style::new().fg(theme.muted);
-    let table = Table::new()
-        .headers([
-            "Device",
-            "Manufacturer / model",
-            "Capacity",
-            "Contents",
-            "Status",
-        ])
-        .rows(rows)
-        .border(Border::empty())
-        .border_top(false)
-        .border_bottom(false)
-        .border_left(false)
-        .border_right(false)
-        .border_header(false)
-        .border_column(false)
-        .wrap(false)
-        .height(body.height)
-        .y_offset(if body.height > 2 {
-            highlight.saturating_sub(usize::from(body.height.saturating_sub(2)))
-        } else {
-            0
-        })
-        .style_fn(move |row, column| {
-            if row == HEADER_ROW {
-                header_style
-            } else if focus_device && row as usize == highlight {
-                selected_style
-            } else if selected_row == Some(row as usize) {
-                if column == 0 {
-                    explicit_style
+    let compact = body.width < 90;
+    let table = if compact {
+        let total = usize::from(body.width.max(1));
+        let device_width = (total / 2).saturating_sub(1).clamp(8, 16);
+        let detail_width = total.saturating_sub(device_width).saturating_sub(1).max(4);
+        let rows: Vec<Vec<String>> = app
+            .devices
+            .iter()
+            .enumerate()
+            .map(|(index, device)| {
+                let selected = app.selected_device.as_ref().is_some_and(|chosen| {
+                    chosen.path == device.path && chosen.same_snapshot(device)
+                });
+                let marker = if selected {
+                    glyph(app.ascii, "●", "*")
+                } else if focus_device && index == highlight {
+                    glyph(app.ascii, "▸", ">")
+                } else {
+                    " "
+                };
+                let status = if image_size.is_some_and(|size| device.capacity < size) {
+                    "Too small"
+                } else {
+                    "Ready"
+                };
+                vec![
+                    truncate_text(
+                        &sanitize_controls(&format!("{marker} {}", device.path)),
+                        device_width,
+                    ),
+                    truncate_text(
+                        &sanitize_controls(&format!(
+                            "{} · {} · {}",
+                            device.display_name(),
+                            decimal_gb(device.capacity),
+                            status
+                        )),
+                        detail_width,
+                    ),
+                ]
+            })
+            .collect();
+        Table::new()
+            .headers([
+                truncate_text("Device", device_width),
+                truncate_text("Model / capacity", detail_width),
+            ])
+            .rows(rows)
+            .border(Border::empty())
+            .border_top(false)
+            .border_bottom(false)
+            .border_left(false)
+            .border_right(false)
+            .border_header(false)
+            .border_column(false)
+            .wrap(false)
+            .height(body.height)
+            .y_offset(if body.height > 2 {
+                highlight.saturating_sub(usize::from(body.height.saturating_sub(2)))
+            } else {
+                0
+            })
+            .style_fn(move |row, column| {
+                if row == HEADER_ROW {
+                    header_style
+                } else if focus_device && row as usize == highlight {
+                    selected_style
+                } else if selected_row == Some(row as usize) {
+                    if column == 0 {
+                        explicit_style
+                    } else {
+                        normal_style
+                    }
+                } else if column == 1 {
+                    muted_style
                 } else {
                     normal_style
                 }
-            } else if column == 4 {
-                muted_style
+            })
+    } else {
+        Table::new()
+            .headers([
+                "Device",
+                "Manufacturer / model",
+                "Capacity",
+                "Contents",
+                "Status",
+            ])
+            .rows(rows)
+            .border(Border::empty())
+            .border_top(false)
+            .border_bottom(false)
+            .border_left(false)
+            .border_right(false)
+            .border_header(false)
+            .border_column(false)
+            .wrap(false)
+            .height(body.height)
+            .y_offset(if body.height > 2 {
+                highlight.saturating_sub(usize::from(body.height.saturating_sub(2)))
             } else {
-                normal_style
-            }
-        });
+                0
+            })
+            .style_fn(move |row, column| {
+                if row == HEADER_ROW {
+                    header_style
+                } else if focus_device && row as usize == highlight {
+                    selected_style
+                } else if selected_row == Some(row as usize) {
+                    if column == 0 {
+                        explicit_style
+                    } else {
+                        normal_style
+                    }
+                } else if column == 4 {
+                    muted_style
+                } else {
+                    normal_style
+                }
+            })
+    };
     (&table).render(body, buf);
 }
 
@@ -431,7 +543,7 @@ fn render_media(buf: &mut Buffer, area: Rect, app: &App) {
             body.x,
             body.y,
             body.width,
-            "Highlight a destination to preview its media information.",
+            "Highlight a destination for details.",
             Style::new().fg(theme.muted),
         );
         return;
@@ -472,7 +584,7 @@ fn render_media(buf: &mut Buffer, area: Rect, app: &App) {
         vec!["Partitions".to_owned(), partitions],
     ];
     let header_style = Style::new()
-        .fg(theme.highlight)
+        .fg(theme.success[2])
         .add_modifier(Modifier::BOLD);
     let label_style = Style::new().fg(theme.muted);
     let value_style = Style::new().fg(theme.fg);
@@ -514,23 +626,26 @@ fn render_action(buf: &mut Buffer, area: Rect, app: &App) {
         .selected_device
         .as_ref()
         .map(|device| device.path.as_str());
+    let content = inset(area);
+    if content.width == 0 {
+        return;
+    }
     let button = selected_path
-        .map(|path| format!("[ Flash to {path} ]"))
-        .unwrap_or_else(|| "[ Flash ]".into());
-    let button_width = button.width() as u16;
-    let button_style = if enabled {
-        Style::new()
-            .fg(theme.fg)
-            .bg(theme.error[0])
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().fg(theme.muted).bg(theme.surface)
-    };
-    let button_x = area
-        .right()
-        .saturating_sub(button_width.saturating_add(1))
-        .max(area.x);
-    put(buf, button_x, area.y, button_width, &button, button_style);
+        .map(|path| format!("Flash to {path}"))
+        .unwrap_or_else(|| "Flash".into());
+    let selected = app.focus() == ControlId::Flash;
+    let button_y = area.bottom().saturating_sub(1);
+    draw_right_buttons(
+        buf,
+        Rect {
+            x: content.x,
+            y: button_y,
+            width: content.width,
+            height: 1,
+        },
+        app,
+        &[(&button, selected, enabled)],
+    );
     let warning = if enabled {
         if let Some(path) = selected_path {
             format!("Writing will erase the installation on {path}.")
@@ -547,13 +662,19 @@ fn render_action(buf: &mut Buffer, area: Rect, app: &App) {
     } else {
         Style::new().fg(theme.muted).bg(theme.surface)
     };
-    let warning_width = button_x.saturating_sub(area.x.saturating_add(1));
-    put(
-        buf,
-        area.x.saturating_add(1),
-        area.y,
-        warning_width,
-        &warning,
-        warning_style,
-    );
+    let lines = wrap_words(&[warning], usize::from(content.width.max(1)));
+    for (index, line) in lines
+        .iter()
+        .take(usize::from(area.height.saturating_sub(1)))
+        .enumerate()
+    {
+        put(
+            buf,
+            content.x,
+            area.y.saturating_add(index as u16),
+            content.width,
+            line,
+            warning_style,
+        );
+    }
 }

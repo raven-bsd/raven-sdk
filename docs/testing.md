@@ -82,7 +82,7 @@ restoration. They require neither sudo nor a card reader.
 - **TUI rendering** (`tui/render_ut.rs`) — rtop palette constants, rounded
   glamour shell, powerline title, gradient slash rules, Yes/No selected button
   styling/underline, modal content, browser/preview/progress/diagnostics/help
-  content, Glamour classic tabs, media inspector tabs and backend-loaded
+  content, Glamour classic tabs for the media inspector, split Flash/Customise panes, rtop-style solid buttons and backend-loaded
   Files listings/previews, filesystem/change popups, filtered search and
   text/binary inspection, progress fire-gradient meter, result screen,
   sanitized control characters, ASCII mode and small terminal sizes.
@@ -120,7 +120,7 @@ SDK today. See
 [application workflow rules](application-workflow.md#runtime-testing-before-imaging).
 
 
-The redesigned UI tests cover Glamour tabs, browser history and sanitization,
+The redesigned UI tests cover the split Flash/Customise dashboard and Glamour media-inspector tabs, rtop-style solid buttons, alignment and title contrast, browser history and sanitization,
 async image verification with stale-generation rejection, asynchronous overlay
 planning, verified save selection, result-screen safe-removal rules, backend
 media Files listings/previews, deletion staging/undo/export, unified text/binary

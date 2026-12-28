@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
 
-//! Customise tab: source image, ordered overlays, summary and output.
+//! Customise pane: ordered overlays, summary and output.
 
 use ratatui::{
     buffer::Buffer,
@@ -18,126 +18,69 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{ActionId, App, ControlId};
 use super::render::{
-    compact_size, draw_plain_lines, fill_row, inset, path_tail, put, sanitize_controls,
-    section_rule, shorten_suffix,
+    button_width, compact_size, draw_button, draw_plain_lines, draw_right_buttons, fill_row, inset,
+    path_tail, put, sanitize_controls, section_rule, shorten_suffix, truncate_text, wrap_words,
 };
 
 pub(super) fn render(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
     if body.width == 0 || body.height == 0 {
         return;
     }
-    let source_h = 4.min(body.height);
-    let output_h = 3.min(body.height.saturating_sub(source_h));
-    let summary_h = 5.min(body.height.saturating_sub(source_h + output_h));
-    let overlays_h = body.height.saturating_sub(source_h + output_h + summary_h);
+    let mut y = body.y;
+    let mut remaining = body.height;
+    if let Some(action) = action
+        && action.y < body.bottom()
+    {
+        remaining = action.y.saturating_sub(body.y);
+    }
+    let _ = &mut y;
+    let output_h = 3.min(remaining);
+    let summary_h = 6.min(remaining.saturating_sub(output_h));
+    let overlays_h = remaining.saturating_sub(output_h + summary_h);
 
-    let source_area = Rect {
-        height: source_h,
-        ..body
-    };
-    render_customise_source(buf, source_area, app);
-
-    let overlays_area = Rect {
-        y: body.y + source_h,
-        height: overlays_h,
-        ..body
-    };
     if overlays_h > 0 {
-        render_customise_overlays(buf, overlays_area, app);
+        render_customise_overlays(
+            buf,
+            Rect {
+                x: body.x,
+                y,
+                width: body.width,
+                height: overlays_h,
+            },
+            app,
+        );
+        y = y.saturating_add(overlays_h);
     }
 
-    let summary_area = Rect {
-        y: body.y + source_h + overlays_h,
-        height: summary_h,
-        ..body
-    };
     if summary_h > 0 {
-        render_customise_summary(buf, summary_area, app);
+        render_customise_summary(
+            buf,
+            Rect {
+                x: body.x,
+                y,
+                width: body.width,
+                height: summary_h,
+            },
+            app,
+        );
+        y = y.saturating_add(summary_h);
     }
 
-    let output_area = Rect {
-        y: body.y + source_h + overlays_h + summary_h,
-        height: output_h,
-        ..body
-    };
     if output_h > 0 {
-        render_customise_output(buf, output_area, app);
+        render_customise_output(
+            buf,
+            Rect {
+                x: body.x,
+                y,
+                width: body.width,
+                height: output_h,
+            },
+            app,
+        );
     }
 
     if let Some(action) = action {
         render_customise_action(buf, action, app);
-    }
-}
-
-fn render_customise_source(buf: &mut Buffer, area: Rect, app: &App) {
-    let theme = app.theme;
-    let content = inset(section_rule(buf, area, app, "Source image", ""));
-    if content.width == 0 || content.height == 0 {
-        return;
-    }
-    let browse = "[ Browse ]";
-    let browse_width = browse.width() as u16;
-    let browse_x = content.right().saturating_sub(browse_width).max(content.x);
-    let focused = app.focus() == ControlId::BrowseImage;
-    let row_style = if focused {
-        Style::new().fg(theme.fg).bg(theme.selected)
-    } else {
-        Style::new().fg(theme.fg)
-    };
-    fill_row(buf, content, content.y, row_style);
-    let (name, style) = if let Some(info) = app.image_info() {
-        (
-            info.path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| info.path.display().to_string()),
-            row_style,
-        )
-    } else {
-        (
-            "No source image selected.".to_owned(),
-            Style::new().fg(theme.muted),
-        )
-    };
-    let available = content.width.saturating_sub(browse_width + 1);
-    put(
-        buf,
-        content.x,
-        content.y,
-        available,
-        &shorten_suffix(&name, usize::from(available)),
-        style,
-    );
-    put(buf, browse_x, content.y, browse_width, browse, row_style);
-    if content.height > 1 {
-        let folder = app
-            .image_info()
-            .and_then(|info| {
-                info.path
-                    .parent()
-                    .map(|parent| parent.display().to_string())
-            })
-            .unwrap_or_default();
-        put(
-            buf,
-            content.x,
-            content.y + 1,
-            content.width,
-            &path_tail(&folder, content.width),
-            Style::new().fg(theme.muted),
-        );
-    }
-    if content.height > 2
-        && let Some(error) = &app.image_error
-    {
-        put(
-            buf,
-            content.x,
-            content.y + 2,
-            content.width,
-            error,
-            Style::new().fg(theme.error[1]),
-        );
     }
 }
 
@@ -157,64 +100,64 @@ fn render_customise_overlays(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     let controls = [
-        ("[ Add ]", ControlId::AddOverlay, true),
+        ("Add", ControlId::AddOverlay, true),
         (
-            "[ Remove ]",
+            "Remove",
             ControlId::RemoveOverlay,
             !app.draft.overlays.is_empty(),
         ),
         (
-            "[ Move up ]",
+            "Move up",
             ControlId::MoveOverlayUp,
             app.draft.selected_overlay > 0 && !app.draft.overlays.is_empty(),
         ),
         (
-            "[ Move down ]",
+            "Move down",
             ControlId::MoveOverlayDown,
             app.draft.overlays.len() > app.draft.selected_overlay.saturating_add(1),
         ),
-        ("[ Preview ]", ControlId::Preview, app.draft.plan.is_some()),
+        ("Preview", ControlId::Preview, app.draft.plan.is_some()),
     ];
     let focus = app.focus();
-    let selected_style = Style::new()
-        .fg(theme.fg)
-        .bg(theme.selected)
-        .add_modifier(Modifier::BOLD);
-    let enabled_style = Style::new().fg(theme.highlight);
-    let disabled_style = Style::new().fg(theme.muted);
-    let mut control_styles = Vec::new();
-    for (_, control, enabled) in &controls {
-        control_styles.push(if focus == *control {
-            selected_style
-        } else if *enabled {
-            enabled_style
-        } else {
-            disabled_style
-        });
+    let gap = 2u16;
+    let mut x = content.x;
+    let mut row_y = content.y;
+    let mut placed = Vec::new();
+    for (label, control, enabled) in controls {
+        let width = button_width(label).min(content.width);
+        if x > content.x && x.saturating_add(width) > content.right() {
+            x = content.x;
+            row_y = row_y.saturating_add(1);
+        }
+        if row_y >= content.bottom() {
+            break;
+        }
+        placed.push((label, control, enabled, x, row_y, width));
+        x = x.saturating_add(width).saturating_add(gap);
     }
-    let control_table = Table::new()
-        .row(controls.iter().map(|(label, _, _)| (*label).to_owned()))
-        .border(Border::empty())
-        .border_top(false)
-        .border_bottom(false)
-        .border_left(false)
-        .border_right(false)
-        .border_header(false)
-        .border_column(false)
-        .wrap(false)
-        .height(1)
-        .style_fn(move |_, column| control_styles.get(column).copied().unwrap_or(enabled_style));
-    let control_area = Rect {
-        height: 1.min(content.height),
-        ..content
-    };
-    (&control_table).render(control_area, buf);
+    let controls_bottom = placed
+        .last()
+        .map(|(_, _, _, _, y, _)| y.saturating_add(1))
+        .unwrap_or(content.y);
+    for (label, control, enabled, x, y, width) in placed {
+        draw_button(
+            buf,
+            Rect::new(x, y, width, 1),
+            label,
+            focus == control,
+            enabled,
+            theme,
+        );
+    }
     let list_area = Rect {
-        y: content.y + control_area.height,
-        height: content.height.saturating_sub(control_area.height),
+        y: controls_bottom.saturating_add(u16::from(controls_bottom < content.bottom())),
+        height: content
+            .bottom()
+            .saturating_sub(controls_bottom)
+            .saturating_sub(u16::from(controls_bottom < content.bottom())),
         ..content
     };
-    if list_area.height == 0 {
+    if list_area.height == 0 || list_area.y >= list_area.bottom() {
         return;
     }
     if app.draft.overlays.is_empty() {
@@ -228,73 +171,167 @@ fn render_customise_overlays(buf: &mut Buffer, area: Rect, app: &App) {
         );
         return;
     }
-    let rows: Vec<Vec<String>> = app
-        .draft
-        .overlays
-        .iter()
-        .enumerate()
-        .map(|(index, overlay)| {
-            let changes = app.draft.plan.as_ref().map_or(0, |plan| {
-                plan.changes
-                    .iter()
-                    .filter(|change| change.overlay_index == Some(index + 1))
-                    .count()
-            });
-            let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
-                plan.changes
-                    .iter()
-                    .filter(|change| change.overlay_index == Some(index + 1))
-                    .map(|change| change.size)
-                    .sum()
-            });
-            let path = sanitize_controls(&overlay.display().to_string());
-            vec![
-                (index + 1).to_string(),
-                path_tail(&path, list_area.width.saturating_sub(18)),
-                if changes > 0 {
-                    changes.to_string()
-                } else {
-                    "—".into()
-                },
-                if changes > 0 {
-                    compact_size(size)
-                } else {
-                    "—".into()
-                },
-            ]
-        })
-        .collect();
     let selected_overlay = app.draft.selected_overlay;
     let focus_overlays = focus == ControlId::OverlayList;
     let header_style = Style::new()
-        .fg(theme.highlight)
+        .fg(theme.success[2])
         .add_modifier(Modifier::BOLD);
     let selected_row = Style::new().fg(theme.fg).bg(theme.selected);
     let normal = Style::new().fg(theme.fg);
     let muted = Style::new().fg(theme.muted);
-    let table = Table::new()
-        .headers(["Priority", "Directory", "Files", "Size"])
-        .rows(rows)
-        .border(Border::empty())
-        .border_top(false)
-        .border_bottom(false)
-        .border_left(false)
-        .border_right(false)
-        .border_header(false)
-        .border_column(false)
-        .wrap(false)
-        .height(list_area.height)
-        .style_fn(move |row, column| {
-            if row == HEADER_ROW {
-                header_style
-            } else if focus_overlays && row as usize == selected_overlay {
-                selected_row
-            } else if column == 0 || column == 2 || column == 3 {
-                muted
-            } else {
-                normal
-            }
-        });
+    let compact = list_area.width < 90;
+    let table = if compact {
+        let total = usize::from(list_area.width.max(1));
+        let max_changes = app
+            .draft
+            .overlays
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .count()
+                });
+                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .map(|change| change.size)
+                        .sum()
+                });
+                if changes > 0 {
+                    format!("{} · {}", changes, compact_size(size)).width()
+                } else {
+                    1
+                }
+            })
+            .max()
+            .unwrap_or(1)
+            .max("Changes".len());
+        let changes_width = max_changes.min(total.saturating_sub(9)).max(4);
+        let directory_width = total.saturating_sub(changes_width).saturating_sub(1).max(4);
+        let rows: Vec<Vec<String>> = app
+            .draft
+            .overlays
+            .iter()
+            .enumerate()
+            .map(|(index, overlay)| {
+                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .count()
+                });
+                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .map(|change| change.size)
+                        .sum()
+                });
+                let path = sanitize_controls(&overlay.display().to_string());
+                vec![
+                    path_tail(&path, directory_width as u16),
+                    truncate_text(
+                        &if changes > 0 {
+                            format!("{} · {}", changes, compact_size(size))
+                        } else {
+                            "0".into()
+                        },
+                        changes_width,
+                    ),
+                ]
+            })
+            .collect();
+        Table::new()
+            .headers([
+                truncate_text("Directory", directory_width),
+                truncate_text("Changes", changes_width),
+            ])
+            .rows(rows)
+            .border(Border::empty())
+            .border_top(false)
+            .border_bottom(false)
+            .border_left(false)
+            .border_right(false)
+            .border_header(false)
+            .border_column(false)
+            .wrap(false)
+            .height(list_area.height)
+            .style_fn(move |row, column| {
+                if row == HEADER_ROW {
+                    header_style
+                } else if focus_overlays && row as usize == selected_overlay {
+                    selected_row
+                } else if column == 1 {
+                    muted
+                } else {
+                    normal
+                }
+            })
+    } else {
+        let rows: Vec<Vec<String>> = app
+            .draft
+            .overlays
+            .iter()
+            .enumerate()
+            .map(|(index, overlay)| {
+                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .count()
+                });
+                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .map(|change| change.size)
+                        .sum()
+                });
+                let path = sanitize_controls(&overlay.display().to_string());
+                vec![
+                    (index + 1).to_string(),
+                    path_tail(&path, list_area.width.saturating_sub(18)),
+                    if changes > 0 {
+                        changes.to_string()
+                    } else {
+                        "—".into()
+                    },
+                    if changes > 0 {
+                        compact_size(size)
+                    } else {
+                        "—".into()
+                    },
+                ]
+            })
+            .collect();
+        Table::new()
+            .headers(["Priority", "Directory", "Files", "Size"])
+            .rows(rows)
+            .border(Border::empty())
+            .border_top(false)
+            .border_bottom(false)
+            .border_left(false)
+            .border_right(false)
+            .border_header(false)
+            .border_column(false)
+            .wrap(false)
+            .height(list_area.height)
+            .style_fn(move |row, column| {
+                if row == HEADER_ROW {
+                    header_style
+                } else if focus_overlays && row as usize == selected_overlay {
+                    selected_row
+                } else if column == 0 || column == 2 || column == 3 {
+                    muted
+                } else {
+                    normal
+                }
+            })
+    };
     (&table).render(list_area, buf);
 }
 
@@ -395,7 +432,14 @@ fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
             }
         }
     }
-    draw_plain_lines(buf, content, &lines, 0);
+    let width = usize::from(content.width.max(1));
+    let mut wrapped = Vec::new();
+    for (text, style) in lines {
+        for line in wrap_words(&[text], width) {
+            wrapped.push((line, style));
+        }
+    }
+    draw_plain_lines(buf, content, &wrapped, 0);
 }
 
 fn render_customise_output(buf: &mut Buffer, area: Rect, app: &App) {
@@ -404,16 +448,19 @@ fn render_customise_output(buf: &mut Buffer, area: Rect, app: &App) {
     if content.width == 0 || content.height == 0 {
         return;
     }
-    let focused = app.focus() == ControlId::Output;
-    let style = if focused {
-        Style::new().fg(theme.fg).bg(theme.selected)
-    } else {
-        Style::new().fg(theme.fg)
+    let row = Rect {
+        x: content.x,
+        y: content.y,
+        width: content.width,
+        height: 1,
     };
-    fill_row(buf, content, content.y, style);
-    let change = "[ Change ]";
-    let change_width = change.width() as u16;
-    let x = content.right().saturating_sub(change_width).max(content.x);
+    let change_x = draw_right_buttons(
+        buf,
+        row,
+        app,
+        &[("Change", app.focus() == ControlId::Output, true)],
+    );
+    let available = change_x.saturating_sub(content.x).saturating_sub(1);
     let path = app
         .draft
         .output
@@ -424,16 +471,18 @@ fn render_customise_output(buf: &mut Buffer, area: Rect, app: &App) {
                 .unwrap_or_else(|| path.display().to_string())
         })
         .unwrap_or_else(|| "Not set".into());
-    let available = content.width.saturating_sub(change_width + 1);
     put(
         buf,
         content.x,
         content.y,
         available,
         &shorten_suffix(&path, usize::from(available)),
-        style,
+        Style::new().fg(if app.draft.output.is_some() {
+            theme.fg
+        } else {
+            theme.muted
+        }),
     );
-    put(buf, x, content.y, change_width, change, style);
     if content.height > 1 {
         let folder = app
             .draft
@@ -463,21 +512,22 @@ fn render_customise_action(buf: &mut Buffer, area: Rect, app: &App) {
         .into_iter()
         .find(|action| action.id == ActionId::Save);
     let enabled = save.as_ref().is_some_and(|action| action.enabled);
-    let button = "[ Save image ]";
-    let button_width = button.width() as u16;
-    let button_style = if enabled {
-        Style::new()
-            .fg(theme.fg)
-            .bg(theme.success[0])
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().fg(theme.muted).bg(theme.surface)
-    };
-    let button_x = area
-        .right()
-        .saturating_sub(button_width.saturating_add(1))
-        .max(area.x);
-    put(buf, button_x, area.y, button_width, button, button_style);
+    let content = inset(area);
+    if content.width == 0 {
+        return;
+    }
+    let button_y = area.bottom().saturating_sub(1);
+    draw_right_buttons(
+        buf,
+        Rect {
+            x: content.x,
+            y: button_y,
+            width: content.width,
+            height: 1,
+        },
+        app,
+        &[("Save image", app.focus() == ControlId::Save, enabled)],
+    );
     let status = if enabled {
         "Ready to compose.".to_owned()
     } else {
@@ -489,12 +539,19 @@ fn render_customise_action(buf: &mut Buffer, area: Rect, app: &App) {
     } else {
         Style::new().fg(theme.muted).bg(theme.surface)
     };
-    put(
-        buf,
-        area.x.saturating_add(1),
-        area.y,
-        button_x.saturating_sub(area.x.saturating_add(1)),
-        &status,
-        status_style,
-    );
+    let lines = wrap_words(&[status], usize::from(content.width.max(1)));
+    for (index, line) in lines
+        .iter()
+        .take(usize::from(area.height.saturating_sub(1)))
+        .enumerate()
+    {
+        put(
+            buf,
+            content.x,
+            area.y.saturating_add(index as u16),
+            content.width,
+            line,
+            status_style,
+        );
+    }
 }
