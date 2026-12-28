@@ -228,3 +228,87 @@ fn single_action_consent_denies_every_unsafe_transition() {
     );
     assert!(!replaced_gate.authorize(token, &replacement, true, gen_old));
 }
+
+#[test]
+fn progress_burst_preserves_intermediate_syncs_and_completion_order() {
+    let total = 19 * 1024 * 1024 + 1;
+    let (parent, mut peer) = UnixStream::pair().unwrap();
+    let sender = std::thread::spawn(move || {
+        writeln!(peer, "ready").unwrap();
+        let mut continue_line = String::new();
+        BufReader::new(peer.try_clone().unwrap())
+            .read_line(&mut continue_line)
+            .unwrap();
+        assert_eq!(continue_line, "continue\n");
+        for (stage, done) in [
+            (FlashStage::Writing, 0),
+            (FlashStage::Writing, 8 * 1024 * 1024),
+            (FlashStage::Writing, 16 * 1024 * 1024),
+            (FlashStage::Writing, total),
+            (FlashStage::Flushing, 0),
+            (FlashStage::ReadingBack, total),
+            (FlashStage::Complete, total),
+        ] {
+            let event = FlashProgress {
+                stage,
+                done,
+                total,
+                bytes_per_second: 1.0,
+                eta_seconds: 0.0,
+                message: None,
+            };
+            writeln!(peer, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let mut input = BufReader::new(parent);
+    let mut seen = Vec::new();
+    receive_progress(&mut input, total, &AtomicBool::new(false), &mut |event| {
+        seen.push((event.stage, event.done));
+    })
+    .unwrap();
+    sender.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (FlashStage::Writing, 0),
+            (FlashStage::Writing, 8 * 1024 * 1024),
+            (FlashStage::Writing, 16 * 1024 * 1024),
+            (FlashStage::Writing, total),
+            (FlashStage::Flushing, 0),
+            (FlashStage::ReadingBack, total),
+            (FlashStage::Complete, total),
+        ]
+    );
+}
+
+#[test]
+fn helper_disconnect_before_completion_never_reports_success() {
+    let total = 4096u64;
+    let (parent, mut peer) = UnixStream::pair().unwrap();
+    let sender = std::thread::spawn(move || {
+        writeln!(peer, "ready").unwrap();
+        let mut continue_line = String::new();
+        BufReader::new(peer.try_clone().unwrap())
+            .read_line(&mut continue_line)
+            .unwrap();
+        assert_eq!(continue_line, "continue\n");
+        let event = FlashProgress {
+            stage: FlashStage::ReadingBack,
+            done: total,
+            total,
+            bytes_per_second: 0.0,
+            eta_seconds: 0.0,
+            message: None,
+        };
+        writeln!(peer, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        // Disconnect before Complete: read-back alone is not success.
+        drop(peer);
+    });
+    let mut input = BufReader::new(parent);
+    let error = receive_progress(&mut input, total, &AtomicBool::new(false), &mut |_| {})
+        .unwrap_err()
+        .to_string();
+    sender.join().unwrap();
+    assert!(error.contains("full read-back verification"));
+}

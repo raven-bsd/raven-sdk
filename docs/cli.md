@@ -106,41 +106,54 @@ Cancellation/interruption never publishes a partial image as successful.
 
 ## TUI controls
 
-When launched without arguments, the dashboard offers the newest SDK copy
-in the current directory or its `examples/` folder. Press **Enter** on
-**Open saved image** to verify it and choose a destination. To use another
-file, choose **Open image (original or customised)**.
+Raven Flash has two Glamour tabs: **Flash** and **Customise**. Startup focuses
+Browse on the Image section. The Image browser lists recent images and the
+current directory, hides sidecars, and remembers independent image, overlay
+and output directories. Discovery is automatic and passive; there is no manual
+refresh key or button. At startup a newest local SDK copy is shown in the Image
+section and can be reopened with `s`.
 
-After **Save customised image**, the dialog shows the saved filename and full
-location. The verified copy is selected automatically on the Flash tab without
-reapplying overlays and without starting a write.
-**Esc** keeps the original editing session; **s** on the dashboard reopens the
-last saved copy in this session. Use Up/Down to scroll long results.
+On **Flash**, Tab moves between Browse, Destination and the path-labelled Flash
+control. Arrow keys preview the highlighted destination without selecting it;
+Enter explicitly selects one destination and focuses Flash when the image and
+capacity are ready. The warning and exact device path are shown together. The
+current helper confirmation still requires typing the exact device path once;
+single-action cutover remains blocked pending the documented independent
+consent review. The destination is rechecked and all written bytes are read
+back before the dedicated result screen offers Done, Flash another or Quit.
+Flash another keeps the verified image, clears the destination and requires a
+fresh explicit selection. Save-only results report the saved location and
+never show card-removal advice.
 
-On later launches, the image browser marks SDK copies with `[Custom]` based
-on their manifest. Opening the file verifies its contents and sidecars. For
-**Flash as-is**, select the destination with Enter. Focus moves to **Flash saved
-image**. The current helper confirmation requires typing the exact device path once; single-action cutover remains blocked pending the documented independent consent review. After
-verification, Enter or Esc closes the result. Opening another image preserves
-an explicit selection only when the entire card inventory still matches.
+On **Customise**, ordered overlays can be added, removed and reordered from the
+active Tab focus. Saving publishes a new non-colliding output name such as
+`demo-custom.img` or `demo-custom-2.img`, verifies the bytes and sidecars, clears
+only the applied draft and selects the copy on Flash without replaying overlays.
+`f` opens the effective image filesystem popup (`Del` stages reversible
+deletions, `u` undoes them, `d` opens changes, `e` exports a final removal
+manifest). `d` opens the searchable changes popup with All, Added, Modified,
+Deleted and Conflicts tabs; Enter on a change shows a bounded unified text diff
+or binary metadata. `i` opens image details or the selected destination's
+read-only media inspector.
 
-- `Tab` / `Shift-Tab` — move focus between visible controls on the active tab.
+- `Tab` / `Shift+Tab` — move focus between visible controls on the active tab.
 - `Left` / `Right` — switch between Flash and Customise tabs outside editors.
-- `Arrow keys` — navigate sections, actions, browser entries and preview rows.
-- `Enter` — open/activate; on Destinations it selects one card explicitly (no
-  default selection exists).
-- `Esc` — back, cancel or dismiss; empty `Enter` or `Esc` during device
-  confirmation changes nothing.
-- `F1` — help. `v` — scrollable diagnostics. On the dashboard `r` unmounts
-  eligible desktop mounts on the selected or sole matching SD card and
-  refreshes the list. In the browser it only reloads the directory.
-  `q` — quit (Yes/No confirmation, default
-  No) when no write is active.
-- Browser: `p` enters a direct path, `Left`/`Backspace` goes to the parent,
-  `r` re-reads only the opened directory. Directories are never scanned
-  recursively or automatically.
+- `Arrow keys` — navigate lists, cards and scrollable details.
+- `Enter` — activate the focused control; on Destination it explicitly selects
+  one card (there is no default selection).
+- `Esc` — back, cancel, dismiss or Done; popup closing keys never leak to an
+  underlying destructive action. Empty Enter or Esc during confirmation cancels.
+- `F1` — contextual help. `v` — scrollable diagnostics. `q` — quit when no
+  write is active.
+- Browser: `p` edits a direct path, `~` opens home, `Ctrl+U` clears the path,
+  `Left`/`Backspace` goes to the parent, Esc cancels; `r` reloads only the
+  opened directory. No automatic device scan happens from the browser.
 - Confirmation: type the exact device path shown for the selected card and
-  press Enter; wrong paths remain in the dialog with an inline error. `Esc` or
-  empty Enter cancels. There is no force mode and no default confirmation.
-- Progress: `Esc` cancels before writing starts; once writing, flushing or
-  read-back begins, cancellation is refused for card safety.
+  press Enter; wrong paths remain in the dialog with an inline error. There is
+  no force mode and no default confirmation.
+- Progress: `Esc` cancels only before writing starts; once writing, flushing or
+  read-back begins, cancellation is refused for card safety. Measured synced
+  batches, rate, ETA and elapsed time are shown; unknown rates hide ETA.
+- Result: default is Done (`Enter`/`Esc`). `Left`/`Right` selects Flash another
+  when available; `q` quits. Safe removal appears only after complete read-back
+  and helper release.

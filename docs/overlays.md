@@ -31,8 +31,10 @@ examples/overlay/
   directories.
 - **Ordering.** Repeated `--overlay` arguments are applied in the given order:
   earlier overlays have lower priority, later overlays override earlier entries
-  at the same path. Removal and reordering are available from TUI Actions.
-  Final mutation order is deterministic (parents before children, lexical paths).
+  at the same path. Overlay removal and reordering are available from the
+  Customise tab, which also supports reversible guest deletions and export of a
+  standalone `.raven-overlay.toml` removal layer. Final mutation order is
+  deterministic (parents before children, lexical paths).
 - **Unchanged entries.** An overlay file whose content, mode and ownership
   already match the base image is classified `Unchanged` and is not rewritten.
   Existing directories are always `Unchanged`.
@@ -114,3 +116,16 @@ program, stages it as `/usr/bin/raven-demo` (an AArch64 executable), installs
 `/etc/raven-demo.conf`, `/usr/share/raven-demo/message.txt` and a symlink.
 Empty directories are supported by the same mapping (tested in the composition
 suite).
+
+
+## Removal manifests and deletion markers
+
+An overlay root may contain `.raven-overlay.toml` version 1. Declared removals
+apply before that layer's additions, are excluded from guest files, and are
+validated strictly (absolute paths only, no traversal, no root deletion, no
+type mismatches). Plain directory overlays need no manifest. See
+[composition.md](composition.md) for the example and CLI `--delete` support.
+The preview marker `-` / `Deleted` represents an existing guest path removed
+from the effective filesystem; interactive deletions and exported manifests
+produce the same plan and diff. Guest deletion removes filesystem entries and
+is not media sanitisation.

@@ -147,6 +147,11 @@ fn invalid_invocations_return_usage_exit_code() {
         vec!["--unknown"],
         vec!["--ascii", "--unicode"],
         vec!["image.img", "--bogus"],
+        vec!["--device", "/dev/sdc"],
+        vec!["image.img", "--flash", "/dev/sdc"],
+        vec!["--force"],
+        vec!["--yes"],
+        vec!["--probe-card", "fixture"],
     ] {
         let error = parse_args(&args(&bad)).unwrap_err();
         assert_eq!(error.code, EXIT_USAGE, "{bad:?}: {}", error.message);

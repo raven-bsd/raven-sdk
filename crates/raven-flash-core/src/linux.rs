@@ -1325,6 +1325,27 @@ pub fn unmount_identified_card(key: &str) -> Result<(String, String)> {
     detach_card(card)
 }
 
+/// Authorize one explicitly selected card through an interactive helper and
+/// return a snapshot carrying the scoped authorized identity.
+pub fn authorize_selected_card(
+    name: &str,
+    seq: u64,
+    minimum: u64,
+    authorize: impl FnOnce(&str, &str) -> Result<String>,
+) -> Result<crate::Device> {
+    let cards = candidates(false, minimum, &mut |_| {})?;
+    let card = cards
+        .into_iter()
+        .find(|card| card.name == name && card.seq == seq)
+        .context("selected card removed or replaced before authorization")?;
+    let key = fingerprint(&card)?;
+    let path = card.device_path();
+    let token = authorize(&path, &key)?;
+    let current = inspect(name)?;
+    same(&card, Some(&current))?;
+    authorized_device(current, token)
+}
+
 /// Explicit interactive refresh only. Returns the path of a prepared card.
 pub fn prepare_refresh(
     minimum: u64,

@@ -19,7 +19,8 @@ mod watcher;
 mod tests;
 
 pub use linux::{
-    prepare_refresh, probe_identified_card, revalidate_identity, unmount_identified_card,
+    authorize_selected_card, prepare_refresh, probe_identified_card, revalidate_identity,
+    unmount_identified_card,
 };
 pub use media::*;
 pub use pipeline::{

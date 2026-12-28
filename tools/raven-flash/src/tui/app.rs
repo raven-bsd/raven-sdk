@@ -813,6 +813,77 @@ impl App {
         self.pending_discovery.take()
     }
 
+    /// Replace a device snapshot with its authorized counterpart without
+    /// changing the activation generation or selection.
+    pub fn apply_authorized_device(&mut self, device: Device) {
+        if let Some(slot) = self
+            .devices
+            .iter_mut()
+            .find(|current| current.path == device.path)
+        {
+            *slot = device.clone();
+        }
+        if self
+            .selected_device
+            .as_ref()
+            .is_some_and(|selected| selected.path == device.path)
+        {
+            self.selected_device = Some(device.clone());
+        }
+        if let Some(intent) = self.pending_flash_intent.as_mut()
+            && intent.device.path == device.path
+        {
+            intent.device = device.clone();
+        }
+        if let Some(Modal::ConfirmDevice {
+            device: modal_device,
+            ..
+        }) = self.modal.as_mut()
+            && modal_device.path == device.path
+        {
+            **modal_device = device;
+        }
+    }
+
+    /// Apply passive watcher snapshots while preserving an unchanged
+    /// authorized snapshot for the same media identity.
+    pub fn apply_media_snapshots(
+        &mut self,
+        snapshots: Vec<raven_flash_core::MediaSnapshot>,
+        note: Option<String>,
+    ) {
+        let existing = self.devices.clone();
+        let devices = snapshots
+            .into_iter()
+            .map(|snapshot| {
+                let mut device = Device::from_media_snapshot(&snapshot);
+                if let Some(current) = existing.iter().find(|current| {
+                    current.path == device.path
+                        && current.disk_seq == device.disk_seq
+                        && current.capacity == device.capacity
+                        && current.serial == device.serial
+                        && current.mounted == device.mounted
+                        && current.partitions == device.partitions
+                }) {
+                    device = current.clone();
+                }
+                device
+            })
+            .collect();
+        self.set_devices(devices, note);
+    }
+
+    /// Remove one disconnected device path immediately.
+    pub fn remove_device_path(&mut self, path: &str) {
+        let devices: Vec<Device> = self
+            .devices
+            .iter()
+            .filter(|device| device.path != path)
+            .cloned()
+            .collect();
+        self.set_devices(devices, None);
+    }
+
     /// Keep a user's selection only if the entire snapshot still matches uniquely.
     pub fn set_devices(&mut self, devices: Vec<Device>, note: Option<String>) {
         self.state_generation = self.state_generation.wrapping_add(1);

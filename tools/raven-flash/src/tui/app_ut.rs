@@ -1530,6 +1530,86 @@ fn flash_activation_is_fresh_single_use_and_invalidated_by_changes() {
 }
 
 #[test]
+fn full_simulated_workflow_is_mock_only_and_resets_destination() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    let _ = app.take_discovery_request();
+    let snapshot = raven_flash_core::MediaSnapshot::synthetic(
+        "sdc",
+        "Generic",
+        "Reader",
+        16 << 30,
+        raven_flash_core::MediaKind::UsbCardReader,
+    );
+    app.apply_media_snapshots(vec![snapshot], Some("hotplug fixture".into()));
+    assert_eq!(app.devices.len(), 1);
+    assert!(app.selected_device.is_none(), "insertion never preselects");
+    app.select_image(workspace.fixture.image.clone());
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.focus(), ControlId::Flash);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    app.confirm_authorized("/dev/sdc".into());
+    let request = app
+        .take_worker_request()
+        .expect("one fake deployment request");
+    assert!(request.flash);
+    assert_eq!(request.device.as_ref().unwrap().path, "/dev/sdc");
+    app.apply_progress(PipelineProgress {
+        stage: Stage::Writing,
+        done: 8 * 1024 * 1024,
+        total: 16 * 1024 * 1024,
+        message: "Writing image".into(),
+        bytes_per_second: 2.0 * 1_048_576.0,
+        eta_seconds: 4.0,
+    });
+    assert_eq!(app.progress.as_ref().unwrap().done, 8 * 1024 * 1024);
+    app.apply_progress(PipelineProgress {
+        stage: Stage::Flushing,
+        done: 0,
+        total: 16 * 1024 * 1024,
+        message: "Flushing".into(),
+        bytes_per_second: 0.0,
+        eta_seconds: 0.0,
+    });
+    app.apply_progress(PipelineProgress {
+        stage: Stage::ReadingBack,
+        done: 16 * 1024 * 1024,
+        total: 16 * 1024 * 1024,
+        message: "Full read-back verification".into(),
+        bytes_per_second: 0.0,
+        eta_seconds: 0.0,
+    });
+    app.finish_deploy(Ok(DeployResult {
+        image_path: workspace.fixture.image.clone(),
+        composed: None,
+        flashed: true,
+        image_sha256: "d".repeat(64),
+        image_size: 16 * 1024 * 1024,
+        overlay_operations: 0,
+        verified_bytes: 16 * 1024 * 1024,
+        writing_seconds: 4.0,
+        flushing_seconds: 1.0,
+        verification_seconds: 2.0,
+        total_seconds: 7.0,
+    }));
+    let result = app.result.as_ref().unwrap();
+    assert!(result.safe_removal);
+    assert_eq!(result.verified_bytes, 16 * 1024 * 1024);
+    assert_eq!(app.screen, Screen::Result);
+    assert!(app.selected_device.is_none());
+    assert!(app.devices.is_empty());
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::DeviceList);
+    assert!(app.selected_device.is_none());
+    assert!(app.take_worker_request().is_none());
+}
+
+#[test]
 fn browser_popup_uses_history_hides_sidecars_and_recovers_missing_recent() {
     use crate::tui::history::{DirectorySlot, HistoryStore};
 

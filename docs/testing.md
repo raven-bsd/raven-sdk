@@ -53,13 +53,20 @@ restoration. It requires neither sudo nor a card reader.
   image selection, overlay add/remove/reorder, plan recomputation, preview
   navigation, conflict blocking, exact device selection and confirmation,
   wrong-path/empty-Enter/Escape cancellation, no automatic device selection,
-  refresh clearing selection, progress stages, pre-write cancellation vs
-  write-phase refusal, persistent result/error modals, help/diagnostics scroll,
-  output editing/clearing, quit modal default No.
+  automatic inventory updates without preselecting or clearing matching
+  identity, async image verification/generation rejection, async plan
+  generation rejection, deletion staging/undo/export/source scoping, fresh
+  Flash activation invalidation, progress stages, pre-write cancellation vs
+  write-phase refusal, dedicated result/Flash another/safe-removal rules,
+  help/diagnostics/inspector scrolling, output editing/clearing and quit modal
+  default No.
 - **TUI rendering** (`tui/render_ut.rs`) — rtop palette constants, rounded
   glamour shell, powerline title, gradient slash rules, Yes/No selected button
   styling/underline, modal content, browser/preview/progress/diagnostics/help
-  content, persistent error render, ASCII mode and small terminal sizes.
+  content, Glamour classic tabs, media inspector tabs, filesystem/change
+  popups, filtered search and text/binary inspection, progress fire-gradient
+  meter, result screen, sanitized control characters, ASCII mode and small
+  terminal sizes.
 
 ## Real release image test
 

@@ -623,6 +623,38 @@ fn filesystem_and_changes_popups_stage_undo_filter_search_and_inspect() {
 }
 
 #[test]
+fn binary_change_inspection_is_bounded_and_sanitized() {
+    let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    let overlay = tempfile::tempdir().unwrap();
+    let root = overlay.path().join("binary-overlay");
+    let binary = root.join("opt/binary.bin");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, b"\x00\x01\x02ELF-control\x07-data").unwrap();
+    app.add_overlay(root);
+    complete_plan_request(&mut app);
+    // Rebase on Customise and open the changes popup.
+    app.set_focus(ControlId::OverlayList);
+    app.open_changes();
+    app.on_key(key(KeyCode::Char('/')));
+    for ch in "binary.bin".chars() {
+        app.on_key(key(KeyCode::Char(ch)));
+    }
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.modal, Some(Modal::ChangeInspect { .. })));
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("Inspect /opt/binary.bin"));
+    assert!(text.contains("SHA-256"));
+    assert!(text.contains("Action"));
+    assert!(!text.contains('\0'));
+    assert!(!text.contains('\u{7}'));
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    app.on_key(key(KeyCode::Esc));
+    let _ = image_dir;
+}
+
+#[test]
 fn quit_modal_matches_rtop_yes_no_buttons() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.on_key(key(KeyCode::Char('q')));

@@ -259,6 +259,7 @@ pub(crate) fn run_loop_with_backend(
     modes: &TerminalModes,
     backend: &mut dyn crate::linux_backend::FrontendBackend,
 ) -> io::Result<()> {
+    let watcher = backend.start_watcher();
     let mut worker: Option<Worker> = None;
     let mut image_worker: Option<ImageWorker> = None;
     let mut plan_worker: Option<PlanWorker> = None;
@@ -267,6 +268,22 @@ pub(crate) fn run_loop_with_backend(
     let mut theme_stamp = theme::source_stamp();
     let result = (|| -> io::Result<()> {
         loop {
+            if let Some(receiver) = watcher.as_ref() {
+                while let Ok(update) = receiver.try_recv() {
+                    match update {
+                        raven_flash_core::WatcherUpdate::Inventory { media, .. } => {
+                            app.apply_media_snapshots(media, None);
+                        }
+                        raven_flash_core::WatcherUpdate::Removed { path, .. } => {
+                            app.remove_device_path(&path);
+                        }
+                        raven_flash_core::WatcherUpdate::Notice { message, .. } => {
+                            app.devices_note = Some(message);
+                        }
+                    }
+                    dirty = true;
+                }
+            }
             if let Some(request) = app.take_image_request() {
                 drop(image_worker.take());
                 image_worker = Some(spawn_image_worker(request));
@@ -338,8 +355,13 @@ pub(crate) fn run_loop_with_backend(
                     .selected_device
                     .as_ref()
                     .map(|device| (device.name.clone(), device.disk_seq));
-                let outcome = backend.reconcile(terminal, modes, minimum, prepare, selected)?;
-                match outcome {
+                let mut authorize =
+                    |path: &str, key: &str, probe: bool| -> anyhow::Result<String> {
+                        modes.handoff(terminal, || {
+                            crate::linux_backend::run_authorize_command(path, key, probe)
+                        })?
+                    };
+                match backend.reconcile(minimum, prepare, selected, &mut authorize) {
                     Ok((devices, note)) => app.set_devices(devices, note),
                     Err(error) => app.set_devices(
                         Vec::new(),
@@ -349,6 +371,31 @@ pub(crate) fn run_loop_with_backend(
                 dirty = true;
             }
             let mut session = None;
+            if let Some(Modal::ConfirmDevice { device, .. }) = &app.modal {
+                let current = app
+                    .devices
+                    .iter()
+                    .find(|current| current.path == device.path && device.same_snapshot(current))
+                    .cloned();
+                if let Some(current) = current
+                    && current.authorized_identity().is_none()
+                {
+                    let minimum = app.image_info().map_or(0, |info| info.size);
+                    let mut authorize =
+                        |path: &str, key: &str, probe: bool| -> anyhow::Result<String> {
+                            modes.handoff(terminal, || {
+                                crate::linux_backend::run_authorize_command(path, key, probe)
+                            })?
+                        };
+                    match backend.authorize_device(&current, minimum, &mut authorize) {
+                        Ok(authorized) => app.apply_authorized_device(authorized),
+                        Err(error) => {
+                            app.card_session_failed(format!("{error:#}"));
+                        }
+                    }
+                    dirty = true;
+                }
+            }
             if let Some(Modal::ConfirmDevice { device, .. }) = &app.modal
                 && let Some(identity) = app.devices.iter().find_map(|current| {
                     (current.path == device.path && device.same_snapshot(current))
@@ -356,7 +403,10 @@ pub(crate) fn run_loop_with_backend(
                         .flatten()
                 })
             {
-                let result = backend.start_session(terminal, modes, &identity)?;
+                let mut handoff = |identity: &str| -> anyhow::Result<Option<(Session, String)>> {
+                    modes.handoff(terminal, || Session::start(identity))?
+                };
+                let result = backend.start_session(&identity, &mut handoff);
                 match result {
                     Ok(Some((authorized, typed))) => {
                         app.confirm_authorized(typed);
@@ -414,6 +464,7 @@ pub(crate) fn run_loop_with_backend(
                     }
                 }
             }
+            backend.set_watcher_claimed(app.progress.is_some() || worker.is_some());
             if app.should_quit {
                 return Ok(());
             }
