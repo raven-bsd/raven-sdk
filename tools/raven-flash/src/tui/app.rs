@@ -289,8 +289,8 @@ pub struct App {
     pending_worker: Option<DeployRequest>,
     /// Cancellation flag shared with the worker.
     pub cancel_flag: Option<Arc<AtomicBool>>,
-    /// Pending device discovery minimum size.
-    pending_discovery: Option<u64>,
+    /// Minimum size and whether the user explicitly requested unmounting.
+    pending_discovery: Option<(u64, bool)>,
     /// Last completed result lines (for diagnostics/history).
     pub last_result: Option<String>,
 }
@@ -337,7 +337,7 @@ impl App {
             should_quit: false,
             pending_worker: None,
             cancel_flag: None,
-            pending_discovery: Some(0),
+            pending_discovery: Some((0, false)),
             last_result: None,
         }
     }
@@ -377,14 +377,14 @@ impl App {
         self.pending_worker.take()
     }
 
-    /// Take a pending device discovery minimum size.
-    pub fn take_discovery_request(&mut self) -> Option<u64> {
+    /// Take a pending inventory request and its explicit preparation flag.
+    pub fn take_discovery_request(&mut self) -> Option<(u64, bool)> {
         self.pending_discovery.take()
     }
 
     /// Request device rediscovery.
     pub fn request_refresh(&mut self) {
-        self.pending_discovery = Some(self.image_info().map_or(0, |info| info.size));
+        self.pending_discovery = Some((self.image_info().map_or(0, |info| info.size), true));
     }
 
     /// Install discovered devices, clearing any prior selection.
@@ -404,7 +404,7 @@ impl App {
                 self.base_error = None;
                 self.output = default_output_for(&path);
                 self.selected_device = None;
-                self.pending_discovery = Some(size);
+                self.pending_discovery = Some((size, false));
                 self.notice = Some(format!("Selected base image {}", path.display()));
                 self.recompute_plan();
             }
@@ -743,9 +743,9 @@ impl App {
             },
             ActionItem {
                 id: ActionId::RefreshDevices,
-                label: "Refresh eligible devices".into(),
+                label: "Refresh and unmount SD card".into(),
                 enabled: true,
-                hint: "re-enumerate eligible removable SD cards".into(),
+                hint: "unmount the selected or sole eligible SD card and rescan".into(),
             },
             ActionItem {
                 id: ActionId::Save,
@@ -1090,6 +1090,13 @@ impl App {
         }
         if let Some(error) = &self.plan_error {
             lines.push(format!("Plan error: {error}"));
+        }
+        if let Some(note) = &self.devices_note {
+            lines.extend(note.lines().map(str::to_owned));
+            if note.contains("device access denied") {
+                lines.push("Unmounting does not grant raw device access.".into());
+                lines.push("The device probe requires permission to read the entire card.".into());
+            }
         }
         if !self.devices.is_empty() {
             lines.push(String::new());

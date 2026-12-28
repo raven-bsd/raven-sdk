@@ -209,6 +209,45 @@ fn card() -> Card {
 const HOST: &str = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
 const DESKTOP: &str = "2 1 179:9 / /media/user/Raven\\040BSD rw shared:3 - ufs /dev/mmcblk1p1 rw\n";
 
+#[test]
+fn refresh_only_prepares_a_unique_or_explicitly_selected_card() {
+    let mut first = card();
+    first.mounts = mounted(DESKTOP, &[]).unwrap();
+    assert_eq!(
+        refresh_target(std::slice::from_ref(&first), None).unwrap(),
+        Some(&first)
+    );
+    let mut other = card();
+    other.name = "mmcblk2".into();
+    other.seq += 1;
+    let cards = [first, other];
+    assert!(refresh_target(&cards, None).is_err());
+    assert_eq!(
+        refresh_target(&cards, Some(("mmcblk1", 22))).unwrap(),
+        Some(&cards[0])
+    );
+    assert!(refresh_target(&cards, Some(("mmcblk1", 23))).is_err());
+    assert!(refresh_target(&[], None).unwrap().is_none());
+}
+
+#[test]
+fn authorization_is_bound_to_the_media_and_mount_snapshot() {
+    let mut original = card();
+    original.mounts = mounted(DESKTOP, &[]).unwrap();
+    let mut changed = original.clone();
+    changed.mounts[0].id += 1;
+    assert_ne!(identity(&original), identity(&changed));
+    changed = original.clone();
+    changed.seq += 1;
+    assert_ne!(identity(&original), identity(&changed));
+    assert!(permission_denied(
+        &anyhow::Error::from(io::Error::from_raw_os_error(libc::EACCES)).context("probe")
+    ));
+    assert!(!permission_denied(
+        &io::Error::from_raw_os_error(libc::EBUSY).into()
+    ));
+}
+
 fn mounted(extra: &str, busy: &[&str]) -> Result<Vec<Mount>> {
     let protected = busy.iter().map(|dev| dev.to_string()).collect();
     mount_plan(&card(), &format!("{HOST}{extra}"), protected, &|dev| {

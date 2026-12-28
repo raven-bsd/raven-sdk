@@ -11,6 +11,20 @@ mod tui;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Narrow, interactive sudo entry point. No image, overlay or write operation.
+    if let [option, key] = args.as_slice()
+        && option == "--unmount-identified-card"
+    {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            std::process::exit(2);
+        }
+        if let Err(error) = raven_flash_core::unmount_identified_card(key) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let code = match cli::parse_args(&args).and_then(cli::execute) {
         Ok(()) => cli::EXIT_OK,
         Err(error) => {

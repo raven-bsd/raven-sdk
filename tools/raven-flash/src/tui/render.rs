@@ -56,7 +56,8 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
     let hints = match app.screen {
         Screen::Main => {
-            " q quit  Tab focus  ↑↓ select  Enter open  F1 help  v details  r refresh ".to_owned()
+            " q quit  Tab focus  ↑↓ select  Enter open  F1 help  v details  r refresh/unmount "
+                .to_owned()
         }
         Screen::Browser => {
             " Enter open/select  ← parent  p path  r refresh  Esc back  F1 help ".to_owned()
@@ -435,21 +436,24 @@ fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
 
 fn render_devices(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let detail = if app.devices.is_empty() {
+    let detail = if app.devices.is_empty() && app.devices_note.is_some() {
+        "access issue".to_owned()
+    } else if app.devices.is_empty() {
         "none eligible".to_owned()
     } else {
         format!("{} eligible", app.devices.len())
     };
     let content = inset(section_rule(buf, area, app, "Destinations", &detail));
     if app.devices.is_empty() {
-        let mut lines = vec![(
-            app.devices_note
-                .clone()
-                .unwrap_or_else(|| "No eligible removable SD cards.".into()),
-            Style::new().fg(theme.muted),
-        )];
+        let mut lines: Vec<_> = app
+            .devices_note
+            .as_deref()
+            .unwrap_or("No eligible removable SD cards.")
+            .lines()
+            .map(|line| (line.to_owned(), Style::new().fg(theme.muted)))
+            .collect();
         lines.push((
-            "Press r to refresh after inserting a card.".into(),
+            "r: refresh and unmount SD card | v: details".into(),
             Style::new().fg(theme.muted),
         ));
         draw_plain_lines(buf, content, &lines, 0);
@@ -509,6 +513,19 @@ fn render_devices(buf: &mut Buffer, area: Rect, app: &App) {
             );
         }
         y += 2;
+    }
+    if let Some(note) = &app.devices_note {
+        for line in note.lines().take(usize::from(bottom.saturating_sub(y))) {
+            put(
+                buf,
+                content.x,
+                y,
+                content.width,
+                line,
+                Style::new().fg(theme.muted),
+            );
+            y += 1;
+        }
     }
 }
 
@@ -1080,7 +1097,7 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                 "  Esc               back, cancel or dismiss".into(),
                 "  F1                this help".into(),
                 "  v                 detailed diagnostics".into(),
-                "  r                 refresh devices or directory".into(),
+                "  r                 refresh and unmount selected/sole SD card; in browser: reload directory".into(),
                 "  q                 quit when no write is active".into(),
                 String::new(),
                 "Main screen".into(),

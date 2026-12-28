@@ -32,6 +32,24 @@ fn render_app(app: &App, width: u16, height: u16) -> String {
     buffer_text(&terminal)
 }
 
+#[test]
+fn blocked_card_is_visible_but_cannot_be_selected() {
+    let mut app = App::new(false, DashboardTheme::default());
+    app.set_devices(
+        vec![],
+        Some("/dev/sdc (mounted): device access denied".into()),
+    );
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("/dev/sdc (mounted): device access denied"));
+    assert!(!text.contains("No eligible removable SD cards"));
+    assert!(
+        app.diagnostics_lines()
+            .iter()
+            .any(|line| line.contains("/dev/sdc"))
+    );
+    assert!(app.selected_device.is_none());
+}
+
 fn app_with_plan(sidecars: bool) -> (tempfile::TempDir, tempfile::TempDir, App) {
     let fixture = build_image(8 * 1024 * 1024, 183, |_| {});
     if sidecars {

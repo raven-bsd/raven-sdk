@@ -9,8 +9,9 @@ command.
 
 ## Discovery and eligibility
 
-`raven-flash list` only inspects Linux sysfs and udev metadata. It never opens
-an ineligible device to read filesystem signatures. A card is eligible only
+Startup, image selection and `raven-flash list` perform read-only discovery.
+They check sysfs, udev and host storage use before probing signatures.
+A card is eligible only
 when all of these checks pass:
 
 - The device is a local, writable, removable whole disk with a non-zero
@@ -26,6 +27,20 @@ when all of these checks pass:
 
 Refusal details are available with `raven-flash list --verbose`. No destination
 is selected by default, including when exactly one card is present.
+
+## Explicit refresh
+
+On the dashboard, `r` or **Refresh and unmount SD card** prepares the selected
+card or the sole matching candidate. With several candidates, select one first.
+The browser's refresh key only reloads the directory. Refresh never opens a
+device for writing and clears any prior selection.
+
+If probing or unmounting needs authorization, the terminal returns to `sudo`
+for a single unmount operation. The helper repeats discovery and matches the
+device name, kernel disk sequence, capacity and mount IDs before probing and
+detaching eligible desktop mounts. A busy filesystem stops preparation.
+Authorization does not grant the TUI raw device access. A card that still
+cannot be probed appears with an access error and cannot be selected for writing.
 
 ## Write preparation
 

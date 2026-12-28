@@ -13,7 +13,9 @@ use crossterm::{
     event::{self, Event, KeyEventKind},
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
-use raven_flash_core::{DeployResult, PipelineProgress, discover_devices, run_deploy};
+use raven_flash_core::{
+    DeployResult, PipelineProgress, device_inventory, prepare_refresh, run_deploy,
+};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{
@@ -85,6 +87,26 @@ fn terminal_hangup(error: &io::Error) -> bool {
     )
 }
 
+fn authorize_unmount(
+    terminal: &mut ratatui::DefaultTerminal,
+    path: &str,
+    key: &str,
+) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    // Return the terminal to sudo. Never read credentials into the TUI or
+    // elevate image composition, the browser, or the interactive application.
+    ratatui::restore();
+    eprintln!("Raven Flash: authorization required to unmount {path}.");
+    let result = std::process::Command::new("/usr/bin/sudo")
+        .arg("--")
+        .arg(exe)
+        .args(["--unmount-identified-card", key])
+        .status();
+    *terminal = ratatui::try_init()?;
+    anyhow::ensure!(result?.success(), "{path}: unmount denied or failed");
+    Ok(())
+}
+
 fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut worker: Option<Worker> = None;
     let mut dirty = true;
@@ -92,21 +114,25 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
     let mut theme_stamp = theme::source_stamp();
     let result = (|| -> io::Result<()> {
         loop {
-            if let Some(minimum) = app.take_discovery_request() {
-                let mut diagnostics = Vec::new();
-                match discover_devices(minimum, false, &mut |line| {
-                    diagnostics.push(line.to_owned());
-                }) {
-                    Ok(devices) => {
-                        let note = if devices.is_empty() {
-                            Some(if diagnostics.is_empty() {
-                                "No eligible removable SD cards.".into()
-                            } else {
-                                diagnostics.join("; ")
-                            })
-                        } else {
-                            None
-                        };
+            if let Some((minimum, prepare)) = app.take_discovery_request() {
+                if prepare {
+                    let selected = app
+                        .selected_device
+                        .and_then(|i| app.devices.get(i))
+                        .map(|d| (d.name.as_str(), d.disk_seq));
+                    app.notice = Some(
+                        match prepare_refresh(minimum, selected, |path, key| {
+                            authorize_unmount(terminal, path, key)
+                        }) {
+                            Ok(Some(path)) => format!("{path} unmounted. Destinations refreshed."),
+                            Ok(None) => "SD cards refreshed.".into(),
+                            Err(error) => format!("Refresh: {error:#}"),
+                        },
+                    );
+                }
+                match device_inventory(minimum) {
+                    Ok((devices, notes)) => {
+                        let note = (!notes.is_empty()).then(|| notes.join("\n"));
                         app.set_devices(devices, note);
                     }
                     Err(error) => app.set_devices(

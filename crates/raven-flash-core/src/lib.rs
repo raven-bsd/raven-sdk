@@ -15,6 +15,7 @@ mod transfer;
 #[path = "lib_ut.rs"]
 mod tests;
 
+pub use linux::{prepare_refresh, unmount_identified_card};
 pub use pipeline::{DeployRequest, DeployResult, PipelineProgress, Stage, run_deploy};
 pub use raven_image::{
     FlashImage, ImageInfo, human_bytes, load_for_flash, open_image, verify_image,
@@ -208,6 +209,12 @@ pub fn discover_devices(
 ) -> Result<Vec<Device>> {
     let cards = linux::discover(verbose, minimum_bytes, log)?;
     Ok(cards.into_iter().map(Device::from).collect())
+}
+
+/// Read-only TUI inventory. Probe failures are shown separately from eligible cards.
+pub fn device_inventory(minimum: u64) -> Result<(Vec<Device>, Vec<String>)> {
+    let (cards, notes) = linux::inventory(minimum)?;
+    Ok((cards.into_iter().map(Device::from).collect(), notes))
 }
 
 /// Validate the exact device-path confirmation.

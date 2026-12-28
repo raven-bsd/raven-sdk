@@ -642,12 +642,8 @@ fn excluded(name: &str, sys: &Path, reason: &anyhow::Error) -> Vec<String> {
     lines
 }
 
-/// Discover eligible devices without printing. Diagnostics are sent to `log`.
-pub(crate) fn discover(
-    verbose: bool,
-    minimum_bytes: u64,
-    log: &mut dyn FnMut(&str),
-) -> Result<Vec<Card>> {
+// Keep topology-checked candidates separate from probed write destinations.
+fn candidates(verbose: bool, minimum_bytes: u64, log: &mut dyn FnMut(&str)) -> Result<Vec<Card>> {
     let mut cards = Vec::new();
     for entry in fs::read_dir("/sys/class/block")? {
         let entry = entry?;
@@ -665,10 +661,7 @@ pub(crate) fn discover(
         if !name.bytes().all(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
-        match inspect(&name).and_then(|mut card| {
-            card.probe()?;
-            Ok(card)
-        }) {
+        match inspect(&name) {
             Ok(card) => cards.push(card),
             Err(e) if verbose => {
                 for line in excluded(&name, &path, &e) {
@@ -690,6 +683,129 @@ pub(crate) fn discover(
         fits
     });
     Ok(cards)
+}
+
+/// Discover eligible devices without printing. Diagnostics are sent to `log`.
+pub(crate) fn discover(
+    verbose: bool,
+    minimum_bytes: u64,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<Card>> {
+    let mut cards = candidates(verbose, minimum_bytes, log)?;
+    cards.retain_mut(|card| match card.probe() {
+        Ok(()) => true,
+        Err(error) => {
+            if verbose {
+                for line in excluded(&card.name, Path::new(&card.path), &error) {
+                    log(&line);
+                }
+            }
+            false
+        }
+    });
+    Ok(cards)
+}
+
+fn permission_denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Return only fully probed destinations, plus separate non-selectable explanations.
+pub(crate) fn inventory(minimum: u64) -> Result<(Vec<Card>, Vec<String>)> {
+    let mut cards = candidates(false, minimum, &mut |_| {})?;
+    let mut notes = Vec::new();
+    cards.retain_mut(|card| match card.probe() {
+        Ok(()) => true,
+        Err(error) => {
+            let path = card.device_path();
+            notes.push(if permission_denied(&error) {
+                let state = if card.mounts.is_empty() {
+                    "unmounted"
+                } else {
+                    "mounted"
+                };
+                format!("{path} ({state}): device access denied")
+            } else {
+                format!("{path}: {error:#}")
+            });
+            false
+        }
+    });
+    Ok((cards, notes))
+}
+
+// The helper accepts an identity, never an arbitrary device or mount path.
+// Disk sequences distinguish media changes; mount IDs bind the mount plan.
+fn identity(card: &Card) -> String {
+    let mut key = format!("{}:{}:{}", card.name, card.seq, card.capacity);
+    for mount in &card.mounts {
+        key.push_str(&format!(":{}", mount.id));
+    }
+    key
+}
+
+fn refresh_target<'a>(
+    cards: &'a [Card],
+    selected: Option<(&str, u64)>,
+) -> Result<Option<&'a Card>> {
+    if let Some((name, seq)) = selected {
+        return cards
+            .iter()
+            .find(|c| c.name == name && c.seq == seq)
+            .map(Some)
+            .context("selected card removed or replaced; select again");
+    }
+    match cards {
+        [only] => Ok(Some(only)),
+        _ if cards.iter().all(|c| c.mounts.is_empty()) => Ok(None),
+        _ => bail!("multiple SD cards: select one before refreshing"),
+    }
+}
+
+fn detach_card(mut card: Card) -> Result<()> {
+    card.probe()?;
+    let mut refresh = || {
+        let mut current = inspect(&card.name)?;
+        current.probe()?;
+        Ok(current)
+    };
+    let expected = card.prepare(&mut refresh, unmount)?;
+    same(&expected, Some(&refresh()?))
+}
+
+/// Re-discover the exact card after authorization. Never open it for writing.
+pub fn unmount_identified_card(key: &str) -> Result<()> {
+    let card = candidates(false, 0, &mut |_| {})?
+        .into_iter()
+        .find(|c| !c.mounts.is_empty() && identity(c) == key)
+        .context("card or mounts changed during authorization")?;
+    detach_card(card)
+}
+
+/// Explicit interactive refresh only. Returns the path of a prepared card.
+pub fn prepare_refresh(
+    minimum: u64,
+    selected: Option<(&str, u64)>,
+    authorize: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<Option<String>> {
+    let cards = candidates(false, minimum, &mut |_| {})?;
+    let Some(card) = refresh_target(&cards, selected)?.filter(|c| !c.mounts.is_empty()) else {
+        return Ok(None);
+    };
+    let path = card.device_path();
+    if let Err(error) = detach_card(card.clone()) {
+        if !permission_denied(&error) {
+            return Err(error.context(format!("{path}: preparation failed")));
+        }
+        authorize(&path, &identity(card))?;
+    }
+    let current = inspect(&card.name)?;
+    let mut expected = card.clone();
+    expected.mounts.clear();
+    same(&expected, Some(&current))?;
+    Ok(Some(path))
 }
 
 #[allow(dead_code)]

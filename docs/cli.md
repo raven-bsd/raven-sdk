@@ -112,8 +112,10 @@ Cancellation/interruption never publishes a partial image as successful.
   default selection exists).
 - `Esc` — back, cancel or dismiss; empty `Enter` or `Esc` during device
   confirmation changes nothing.
-- `F1` — help. `v` — scrollable diagnostics. `r` — refresh devices or the
-  currently opened browser directory. `q` — quit (Yes/No confirmation, default
+- `F1` — help. `v` — scrollable diagnostics. On the dashboard `r` unmounts
+  eligible desktop mounts on the selected or sole matching SD card and
+  refreshes the list. In the browser it only reloads the directory.
+  `q` — quit (Yes/No confirmation, default
   No) when no write is active.
 - Browser: `p` enters a direct path, `Left`/`Backspace` goes to the parent,
   `r` re-reads only the opened directory. Directories are never scanned

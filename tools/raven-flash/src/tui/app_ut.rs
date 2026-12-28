@@ -32,6 +32,20 @@ fn base_app() -> App {
     App::new(false, DashboardTheme::default())
 }
 
+#[test]
+fn only_explicit_card_refresh_requests_preparation() {
+    let mut app = base_app();
+    assert_eq!(app.take_discovery_request(), Some((0, false)));
+    let fixture = workspace(183, false);
+    app.select_image(fixture.fixture.image.clone());
+    let size = app.image_info().unwrap().size;
+    assert_eq!(app.take_discovery_request(), Some((size, false)));
+    press(&mut app, KeyCode::Char('r'));
+    assert_eq!(app.take_discovery_request(), Some((size, true)));
+    assert!(app.take_discovery_request().is_none());
+    assert!(app.take_worker_request().is_none());
+}
+
 struct Workspace {
     fixture: Fixture,
     overlay_one: PathBuf,
