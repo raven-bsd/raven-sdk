@@ -74,13 +74,16 @@ from the generated tutorial overlay, root:wheel, content, AArch64 ELF), `/etc/ra
 the symlink through the pinned `ufs-core` reader, and
 checks an existing base file's content/mode is preserved.
 
-## QEMU smoke note
+## Runtime testing note
 
 The SDK keeps GPT boundaries and the FAT boot partition byte-identical and
-verifies the UFS root with fsck and read-back. The existing RavenBSD QEMU UFS
-demo is an OS-built x86_64 two-disk demo rather than a Pi 4 SD image and is not
-present as a ready artifact in this workspace; rebuilding it would fall under
-operating-system rebuilding, outside this task's scope. Therefore no QEMU boot
-was run as part of this implementation. The real-image check above is the
-focused end-to-end verification performed; a future CI job with a ready Pi 4
-QEMU harness can add a boot/smoke stage without changing the SDK.
+verifies the UFS root with fsck and read-back. It does not execute application
+binaries on the Linux host or current QEMU harness.
+
+A RavenBSD AArch64 app must be run in a RavenBSD environment: either a
+disposable composed-image copy on a spare SD card in the Pi 4, or a disposable
+QEMU `virt` image with a QEMU-compatible RavenBSD boot image. The Pi 4 release
+image contains Raspberry Pi firmware and `kernel8.img`; it is not a QEMU `virt`
+boot image. No QEMU runtime-test runner or QEMU-image artifact is part of the
+SDK today. See
+[application workflow rules](application-workflow.md#runtime-testing-before-imaging).

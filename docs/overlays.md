@@ -83,8 +83,19 @@ be found in the base image or the planned overlay under `/lib`, `/usr/lib`,
 `/lib64`, `/usr/lib64`, `/usr/local/lib` (or their explicit relative/absolute
 path). Missing libraries are printed as warnings and do not block composition.
 Dependency reporting is best-effort; files larger than 64 MiB skip dynamic
-scanning (headers are still validated), and loader `RPATH` rules are not
-evaluated.
+scanning (headers are still validated), and loader `RPATH`/`RUNPATH` rules and
+`dlopen()` targets are not evaluated. Preview warnings do not prove runtime
+loading.
+
+## Shared libraries
+
+Place `.so` files at their exact target paths, for example
+`overlay/usr/lib/libfoo.so.1` or `overlay/opt/myapp/lib/libbar.so`. Prefer
+standard loader directories. For a non-standard directory, set the executable's
+`DT_RUNPATH` to that directory or launch it with `LD_LIBRARY_PATH`. Preserve
+the SONAME filename and version symlinks, and include transitive dependencies
+not present in the base image. See
+[application workflow rules](application-workflow.md#shared-libraries-in-overlays).
 
 ## Space accounting
 

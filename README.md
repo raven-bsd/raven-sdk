@@ -89,8 +89,9 @@ The TUI uses the same presentation language as RavenBSD `rtop` and Raven
 Setup: palette from `raven-theme`, `ratatui-glamour` rounded gradient panels,
 powerline title segments, gradient section rules, meters and Yes/No buttons.
 See [docs/cli.md](docs/cli.md), [docs/overlays.md](docs/overlays.md),
-[docs/composition.md](docs/composition.md) and
-[docs/device-safety.md](docs/device-safety.md).
+[docs/composition.md](docs/composition.md),
+[docs/device-safety.md](docs/device-safety.md) and
+[docs/application-workflow.md](docs/application-workflow.md).
 
 ## Verification model
 
