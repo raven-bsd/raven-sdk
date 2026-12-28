@@ -269,6 +269,51 @@ fn quit_modal_defaults_to_no_and_requires_confirmation() {
 }
 
 #[test]
+fn passive_discovery_never_prompts_and_refresh_uses_a_fresh_probe() {
+    let previous = std::collections::BTreeMap::from([("same".into(), "verified".into())]);
+    let probe = super::super::probe_token;
+    let no_prompt = || -> anyhow::Result<String> { panic!("passive authorization") };
+    assert_eq!(
+        probe(&previous, None, "same", false, no_prompt).unwrap(),
+        "verified"
+    );
+    assert!(probe(&previous, None, "replacement", false, no_prompt).is_err());
+    let prepared = ("same".into(), "post-unmount".into());
+    assert_eq!(
+        probe(&previous, Some(&prepared), "same", true, no_prompt).unwrap(),
+        "post-unmount"
+    );
+    assert!(probe(&previous, Some(&prepared), "replacement", true, no_prompt).is_err());
+    assert_eq!(
+        super::super::probe_token(&previous, None, "same", true, || Ok("fresh".into())).unwrap(),
+        "fresh"
+    );
+}
+
+#[test]
+fn failed_session_cannot_retry_on_repeated_enter() {
+    let (_workspace, mut app) = ready_app(true);
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.selected_device = Some(0);
+    activate_action(&mut app, ActionId::Flash);
+    app.card_session_failed("exclusive access unavailable".into());
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Result { success: false, .. })
+    ));
+    for _ in 0..10 {
+        press(&mut app, KeyCode::Enter);
+    }
+    assert!(app.modal.is_none());
+    assert!(app.devices.is_empty());
+    assert!(app.selected_device.is_none());
+    assert!(app.take_worker_request().is_none());
+}
+
+#[test]
 fn authorized_dialog_still_checks_the_exact_selected_path() {
     let fixture = workspace(183, true);
     let mut app = base_app();

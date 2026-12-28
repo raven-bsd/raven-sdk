@@ -235,7 +235,7 @@ fn permission_denial_can_only_be_resolved_by_a_matching_authorized_probe() {
     let denied = |_: &mut Card| Err(io::Error::from_raw_os_error(libc::EACCES).into());
     let authorize = |path: &str, key: &str| {
         assert_eq!(path, "/dev/mmcblk1");
-        assert_eq!(key, identity(&card()));
+        assert_eq!(key, fingerprint(&card()).unwrap());
         fingerprint(&card())
     };
     let (devices, notes) = probe_inventory(vec![card()], denied, |_| Ok(card()), authorize);
@@ -279,7 +279,10 @@ fn privileged_probe_does_not_create_a_local_write_handle() {
     }
     let key = fingerprint(&candidate).unwrap();
     let device = authorized_device(candidate.clone(), key.clone()).unwrap();
-    assert_eq!(device.authorized_identity(), Some(key.as_str()));
+    assert_eq!(
+        device.authorized_identity().unwrap(),
+        format!("mmcblk1:22:{key}")
+    );
     assert!(device.card.is_none());
     assert_eq!(device.path, candidate.device_path());
     for alter in [
@@ -293,6 +296,32 @@ fn privileged_probe_does_not_create_a_local_write_handle() {
         alter(&mut changed);
         assert_ne!(fingerprint(&changed).unwrap(), key);
     }
+}
+
+#[test]
+fn session_rechecks_only_selected_card_and_preserves_probe_errors() {
+    let token = authorized_device(card(), fingerprint(&card()).unwrap()).unwrap();
+    let id = token.authorized_identity().unwrap();
+    let mut other = card();
+    other.name = "mmcblk2".into();
+    let selected = recheck(vec![other, card()], id, |c| {
+        assert_eq!(c.name, "mmcblk1");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(selected.path, "/dev/mmcblk1");
+    let error = recheck(vec![card()], id, |_| bail!("exclusive access unavailable")).unwrap_err();
+    assert!(format!("{error:#}").contains("exclusive access unavailable"));
+    let mut changed = card();
+    changed.seq += 1;
+    assert!(recheck(vec![changed], id, |_| panic!("replaced")).is_err());
+    assert!(
+        recheck(vec![card()], id, |c| {
+            c.children[0].signature.clear();
+            Ok(())
+        })
+        .is_err()
+    );
 }
 
 #[test]

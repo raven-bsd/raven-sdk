@@ -18,6 +18,7 @@ use raven_flash_core::{
     DeployResult, PipelineProgress, device_inventory_with, prepare_refresh, run_deploy,
     run_deploy_with,
 };
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{
@@ -116,7 +117,7 @@ fn authorize(
     let (operation, flag) = if probe {
         ("inspect", "--probe-card")
     } else {
-        ("unmount", "--unmount-identified-card")
+        ("unmount and inspect", "--unmount-identified-card")
     };
     eprintln!("Raven Flash: authorization required to {operation} {path}.");
     let result = std::process::Command::new("/usr/bin/sudo")
@@ -135,16 +136,39 @@ fn authorize(
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+// A cached probe can populate the dashboard only. The session independently
+// probes the raw device before confirmation and again before exclusive access.
+fn probe_token(
+    previous: &BTreeMap<String, String>,
+    prepared: Option<&(String, String)>,
+    key: &str,
+    prepare: bool,
+    authorize: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    if let Some((prepared_key, token)) = prepared {
+        anyhow::ensure!(key == prepared_key, "card changed after preparation");
+        Ok(token.clone())
+    } else if prepare {
+        authorize()
+    } else {
+        previous
+            .get(key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("press r to authorize card access"))
+    }
+}
+
 fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut worker: Option<Worker> = None;
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
     let mut theme_stamp = theme::source_stamp();
-    let mut authorized = false;
+    let mut probes = BTreeMap::new();
     let result = (|| -> io::Result<()> {
         loop {
             if let Some((minimum, prepare)) = app.take_discovery_request() {
                 let mut failed = false;
+                let mut prepared = BTreeMap::new();
                 if prepare {
                     let selected = app
                         .selected_device
@@ -153,7 +177,16 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                     app.notice = Some(
                         match prepare_refresh(minimum, selected, |path, key| {
                             authorize(terminal, path, key, false)
-                                .map(|_| ())
+                                .and_then(|output| {
+                                    let (key, token) = output.split_once(':').ok_or_else(|| {
+                                        anyhow::anyhow!("invalid preparation response")
+                                    })?;
+                                    prepared.insert(
+                                        path.to_owned(),
+                                        (key.to_owned(), token.to_owned()),
+                                    );
+                                    Ok(())
+                                })
                                 .inspect_err(|_| failed = true)
                         }) {
                             Ok(Some(path)) => format!("{path} unmounted. Destinations refreshed."),
@@ -162,24 +195,33 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                         },
                     );
                 }
+                let previous = std::mem::take(&mut probes);
                 match device_inventory_with(minimum, |path, key| {
-                    anyhow::ensure!(
-                        !failed && (prepare || authorized),
-                        "press r to authorize card access"
-                    );
-                    let result = authorize(terminal, path, key, true);
-                    authorized = result.is_ok();
-                    failed = !authorized;
-                    result
+                    anyhow::ensure!(!failed, "authorization cancelled or failed");
+                    let token = probe_token(&previous, prepared.get(path), key, prepare, || {
+                        authorize(terminal, path, key, true)
+                    })
+                    .inspect_err(|_| failed = prepare)?;
+                    probes.insert(key.to_owned(), token.clone());
+                    Ok(token)
                 }) {
                     Ok((devices, notes)) => {
+                        probes.retain(|_, token| {
+                            devices.iter().any(|d| {
+                                d.authorized_identity().and_then(|id| id.rsplit(':').next())
+                                    == Some(token.as_str())
+                            })
+                        });
                         let note = (!notes.is_empty()).then(|| notes.join("\n"));
                         app.set_devices(devices, note);
                     }
-                    Err(error) => app.set_devices(
-                        Vec::new(),
-                        Some(format!("Device discovery failed: {error}")),
-                    ),
+                    Err(error) => {
+                        probes.clear();
+                        app.set_devices(
+                            Vec::new(),
+                            Some(format!("Device discovery failed: {error}")),
+                        )
+                    }
                 }
                 dirty = true;
             }
@@ -200,8 +242,8 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                     }
                     Ok(None) => app.confirm_authorized(String::new()),
                     Err(error) => {
-                        app.modal = None;
-                        app.notice = Some(format!("Card authorization failed: {error:#}"));
+                        probes.clear();
+                        app.card_session_failed(format!("{error:#}"));
                     }
                 }
                 dirty = true;
@@ -222,6 +264,9 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                             dirty = true;
                         }
                         Ok(WorkerMessage::Done(result)) => {
+                            if app.progress.as_ref().is_some_and(|p| p.request.flash) {
+                                probes.clear();
+                            }
                             app.finish_deploy(result);
                             if let Some(mut finished) = worker.take()
                                 && let Some(handle) = finished.handle.take()

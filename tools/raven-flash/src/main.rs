@@ -27,7 +27,8 @@ fn main() {
             "--probe-card" => {
                 raven_flash_core::probe_identified_card(key).map(|id| println!("{id}"))
             }
-            "--unmount-identified-card" => raven_flash_core::unmount_identified_card(key),
+            "--unmount-identified-card" => raven_flash_core::unmount_identified_card(key)
+                .map(|(key, token)| println!("{key}:{token}")),
             _ => device_session::serve(key),
         };
         if let Err(error) = result {

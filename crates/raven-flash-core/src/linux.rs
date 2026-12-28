@@ -644,6 +644,15 @@ fn excluded(name: &str, sys: &Path, reason: &anyhow::Error) -> Vec<String> {
 
 // Keep topology-checked candidates separate from probed write destinations.
 fn candidates(verbose: bool, minimum_bytes: u64, log: &mut dyn FnMut(&str)) -> Result<Vec<Card>> {
+    scan(verbose, minimum_bytes, log, None)
+}
+
+fn scan(
+    verbose: bool,
+    minimum_bytes: u64,
+    log: &mut dyn FnMut(&str),
+    required: Option<&str>,
+) -> Result<Vec<Card>> {
     let mut cards = Vec::new();
     for entry in fs::read_dir("/sys/class/block")? {
         let entry = entry?;
@@ -663,6 +672,9 @@ fn candidates(verbose: bool, minimum_bytes: u64, log: &mut dyn FnMut(&str)) -> R
         }
         match inspect(&name) {
             Ok(card) => cards.push(card),
+            Err(e) if required == Some(&name) => {
+                return Err(e.context(format!("/dev/{name}: eligibility check failed")));
+            }
             Err(e) if verbose => {
                 for line in excluded(&name, &path, &e) {
                     log(&line);
@@ -740,7 +752,8 @@ fn probe_inventory(
                 fingerprint(&card).and_then(|token| authorized_device(card, token))
             }
             Ok(()) => Ok(crate::Device::from(card)),
-            Err(error) if permission_denied(&error) => authorize(&path, &identity(&before))
+            Err(error) if permission_denied(&error) => fingerprint(&before)
+                .and_then(|key| authorize(&path, &key))
                 .and_then(|token| {
                     same(&before, Some(&inspect_card(&before.name)?))?;
                     authorized_device(before, token)
@@ -760,10 +773,11 @@ fn authorized_device(card: Card, token: String) -> Result<crate::Device> {
         token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid card probe response"
     );
+    let session = format!("{}:{}:{token}", card.name, card.seq);
     let mut device = crate::Device::from(card);
     // The local metadata alone never qualifies as a live write handle.
     device.card = None;
-    device.authorized_identity = Some(token);
+    device.authorized_identity = Some(session);
     Ok(device)
 }
 
@@ -774,22 +788,44 @@ fn fingerprint(card: &Card) -> Result<String> {
 
 /// Read-only probe of a topology-checked candidate, bound to its full inventory.
 pub fn probe_identified_card(key: &str) -> Result<String> {
-    let mut card = candidates(false, 0, &mut |_| {})?
-        .into_iter()
-        .find(|c| identity(c) == key)
-        .context("card changed before probe")?;
-    card.probe()?;
-    fingerprint(&card)
+    for mut card in candidates(false, 0, &mut |_| {})? {
+        if fingerprint(&card)? == key {
+            card.probe()?;
+            return fingerprint(&card);
+        }
+    }
+    bail!("card changed before probe")
 }
 
 /// Re-probe from scratch; no caller-supplied path is ever opened.
 pub fn revalidate_identity(token: &str) -> Result<crate::Device> {
-    for card in discover(false, 0, &mut |_| {})? {
-        if fingerprint(&card)? == token {
-            return Ok(card.into());
-        }
-    }
-    bail!("card, partitions or mounts changed; refresh and select again")
+    let name = token.split_once(':').context("missing card identity")?.0;
+    let cards = scan(false, 0, &mut |_| {}, Some(name))?;
+    recheck(cards, token, Card::probe)
+}
+
+fn recheck(
+    cards: Vec<Card>,
+    token: &str,
+    probe: impl FnOnce(&mut Card) -> Result<()>,
+) -> Result<crate::Device> {
+    let (name, rest) = token.split_once(':').context("missing card identity")?;
+    let (seq, expected) = rest.split_once(':').context("missing card fingerprint")?;
+    let mut card = cards
+        .into_iter()
+        .find(|c| c.name == name)
+        .context("selected card is no longer available")?;
+    ensure!(
+        card.seq == seq.parse::<u64>()?,
+        "/dev/{name}: media changed (disk sequence {seq} -> {})",
+        card.seq
+    );
+    probe(&mut card).with_context(|| format!("/dev/{name}: read-only recheck failed"))?;
+    ensure!(
+        fingerprint(&card)? == expected,
+        "/dev/{name}: card identity, partition signatures or mounts changed"
+    );
+    Ok(card.into())
 }
 
 // The helper accepts an identity, never an arbitrary device or mount path.
@@ -820,7 +856,7 @@ fn refresh_target<'a>(
     }
 }
 
-fn detach_card(mut card: Card) -> Result<()> {
+fn detach_card(mut card: Card) -> Result<(String, String)> {
     card.probe()?;
     let mut refresh = || {
         let mut current = inspect(&card.name)?;
@@ -828,11 +864,15 @@ fn detach_card(mut card: Card) -> Result<()> {
         Ok(current)
     };
     let expected = card.prepare(&mut refresh, unmount)?;
-    same(&expected, Some(&refresh()?))
+    let mut current = inspect(&card.name)?;
+    let key = fingerprint(&current)?;
+    current.probe()?;
+    same(&expected, Some(&current))?;
+    Ok((key, fingerprint(&current)?))
 }
 
 /// Re-discover the exact card after authorization. Never open it for writing.
-pub fn unmount_identified_card(key: &str) -> Result<()> {
+pub fn unmount_identified_card(key: &str) -> Result<(String, String)> {
     let card = candidates(false, 0, &mut |_| {})?
         .into_iter()
         .find(|c| !c.mounts.is_empty() && identity(c) == key)

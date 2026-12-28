@@ -41,6 +41,10 @@ and matches the device name, kernel disk sequence, capacity and mount IDs before
 probing or detaching eligible desktop mounts. A busy filesystem stops preparation.
 The read-only probe returns a fingerprint of the complete card inventory,
 including partition signatures. A denied probe or changed card stays unselectable.
+Preparing a mounted card returns the post-unmount probe in the same authorization.
+Opening an image never requests authorization. It can reuse a previous dashboard
+probe only if the kernel and udev inventory still matches. A failed session
+clears the selection and shows the failed check until dismissed.
 
 ## Write preparation
 

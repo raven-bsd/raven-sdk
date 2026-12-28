@@ -52,8 +52,11 @@ impl Session {
         let mut answer = String::new();
         ensure!(
             session.channel.read_line(&mut answer)? != 0,
-            "device authorization or revalidation failed"
+            "device authorization cancelled or helper unavailable"
         );
+        if let Some(reason) = answer.strip_prefix("error:") {
+            anyhow::bail!("{}", reason.trim_end());
+        }
         if answer == "\n" {
             return Ok(None);
         }
@@ -198,8 +201,18 @@ pub(crate) fn serve(identity: &str) -> Result<()> {
     channel
         .peer_addr()
         .context("missing private TUI connection")?;
-    let device = revalidate_identity(identity)?;
-    let Some(typed) = confirm(&device)? else {
+    let confirmation = revalidate_identity(identity).and_then(|device| {
+        let typed = confirm(&device)?;
+        Ok((device, typed))
+    });
+    let (device, typed) = match confirmation {
+        Ok(pair) => pair,
+        Err(error) => {
+            writeln!(channel, "error:{error:#}")?;
+            return Ok(());
+        }
+    };
+    let Some(typed) = typed else {
         writeln!(channel)?;
         return Ok(());
     };
@@ -230,7 +243,8 @@ pub(crate) fn serve(identity: &str) -> Result<()> {
         )
     })();
     if let Err(error) = &result {
-        let _ = writeln!(channel, "error:{error:#}");
+        writeln!(channel, "error:{error:#}")?;
+        return Ok(());
     }
     result
 }

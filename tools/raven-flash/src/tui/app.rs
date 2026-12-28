@@ -922,6 +922,23 @@ impl App {
         self.begin_deploy(request);
     }
 
+    pub(super) fn card_session_failed(&mut self, reason: String) {
+        self.set_devices(
+            Vec::new(),
+            Some("Press r to refresh before selecting a card.".into()),
+        );
+        self.focus = MainFocus::Devices;
+        self.result_scroll = 0;
+        self.modal = Some(Modal::Result {
+            success: false,
+            title: "Cannot confirm card".into(),
+            lines: vec![
+                reason,
+                "Nothing was written. Press Esc, then r to refresh.".into(),
+            ],
+        });
+    }
+
     fn begin_device_confirmation(&mut self) {
         let Some(index) = self.selected_device else {
             self.notice = Some("select a destination card first".into());
@@ -1052,6 +1069,12 @@ impl App {
             return;
         };
         let request = progress.request.clone();
+        if request.flash {
+            self.set_devices(
+                Vec::new(),
+                Some("Press r to refresh before selecting a card.".into()),
+            );
+        }
         self.result_scroll = 0;
         match result {
             Ok(result) => {
