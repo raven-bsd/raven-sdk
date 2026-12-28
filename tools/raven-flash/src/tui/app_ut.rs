@@ -376,26 +376,32 @@ fn failed_session_cannot_retry_on_repeated_enter() {
 }
 
 #[test]
-fn authorized_dialog_still_checks_the_exact_selected_path() {
+fn single_action_activation_binds_displayed_destination_and_image() {
     let fixture = workspace(183, true);
     let mut app = base_app();
     app.select_image(fixture.fixture.image.clone());
-    app.set_devices(
-        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
-        None,
-    );
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
-    activate_action(&mut app, ActionId::Flash);
-    app.confirm_authorized("/dev/sdd".into());
+    assert_eq!(app.focus(), ControlId::Flash);
+    assert!(app.ready_for_single_action());
+    assert_eq!(app.arm_single_action().unwrap().path, "/dev/sdc");
     assert!(app.take_worker_request().is_none());
-    app.confirm_authorized(String::new());
+    // Changing the displayed media identity invalidates the intent before activation.
+    let mut changed = card.clone();
+    changed.disk_seq += 1;
+    app.set_devices(vec![changed.clone()], None);
+    assert!(!app.activate_armed_flash());
     assert!(app.take_worker_request().is_none());
-    assert!(app.modal.is_none());
-    activate_action(&mut app, ActionId::Flash);
-    app.confirm_authorized("/dev/sdc".into());
+    app.selected_device = Some(changed.clone());
+    app.set_focus(ControlId::Flash);
+    app.arm_single_action().unwrap();
+    assert!(app.activate_armed_flash());
     let request = app.take_worker_request().unwrap();
+    assert!(request.flash);
     assert_eq!(request.device.unwrap().path, "/dev/sdc");
+    assert!(app.progress.is_some());
 }
 
 #[test]
@@ -450,43 +456,21 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.selected_device, Some(refreshed[0].clone()));
 
+    // A fresh activation binds the displayed snapshot; no typed path dialog exists.
     activate_action(&mut app, ActionId::Flash);
-    let Some(Modal::ConfirmDevice { device, input, .. }) = app.modal.clone() else {
-        panic!("expected confirmation modal");
-    };
-    assert_eq!(device.path, "/dev/sdc");
-    assert!(input.is_empty());
+    assert!(app.modal.is_none());
+    assert!(app.arm_single_action().is_some());
     assert!(app.pending_worker.is_none());
-
-    // Wrong path stays in the modal with an inline error.
-    type_text(&mut app, "/dev/sdd");
-    press(&mut app, KeyCode::Enter);
-    let Some(Modal::ConfirmDevice { error, .. }) = app.modal.clone() else {
-        panic!("modal must remain open");
-    };
-    assert!(error.unwrap().contains("does not match the selected card"));
-    assert!(app.pending_worker.is_none());
-
-    // Escape cancels without changing anything.
+    app.cancel_armed_flash();
+    assert!(app.pending_flash_intent.is_none());
+    assert!(app.single_action_suppressed);
     press(&mut app, KeyCode::Esc);
-    assert!(app.modal.is_none());
     assert!(app.pending_worker.is_none());
     assert_eq!(app.selected_device, Some(refreshed[0].clone()));
 
-    // Empty Enter also cancels.
     activate_action(&mut app, ActionId::Flash);
-    press(&mut app, KeyCode::Enter);
-    assert!(app.modal.is_none());
-    assert!(app.pending_worker.is_none());
-    assert_eq!(app.selected_device, Some(refreshed[0].clone()));
-
-    // Exact path starts the deployment with the confirmed card only.
-    activate_action(&mut app, ActionId::Flash);
-    for ch in "/dev/sdc".chars() {
-        app.on_key(key(KeyCode::Char(ch)));
-    }
-    press(&mut app, KeyCode::Enter);
-    assert!(app.modal.is_none());
+    assert!(app.arm_single_action().is_some());
+    assert!(app.activate_armed_flash());
     assert_eq!(app.screen, Screen::Progress);
     let request = app.take_worker_request().expect("worker request");
     assert!(request.flash);
@@ -550,16 +534,132 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::Flash);
-    press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.ready_for_single_action());
+    assert_eq!(app.arm_single_action().unwrap().path, "/dev/sdc");
     assert!(app.take_worker_request().is_none());
+    assert!(app.modal.is_none());
+}
+
+struct PtyBackend {
+    device: Device,
+    scenario: String,
+    armed: Arc<std::sync::atomic::AtomicUsize>,
+    transferred: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct PtySession {
+    scenario: String,
+    transferred: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::linux_backend::FrontendBackend for PtyBackend {
+    fn reconcile(
+        &mut self,
+        _minimum: u64,
+        _prepare: bool,
+        _selected: Option<(String, u64)>,
+        _authorize: &mut dyn FnMut(&str, &str, bool) -> anyhow::Result<String>,
+    ) -> anyhow::Result<(Vec<Device>, Option<String>)> {
+        Ok((vec![self.device.clone()], None))
+    }
+
+    fn arm_activation(
+        &mut self,
+        device: &Device,
+        _minimum: u64,
+        _authorize: &mut dyn FnMut(&str, &str, bool) -> anyhow::Result<String>,
+        _handoff: &mut dyn FnMut(
+            &str,
+            &str,
+        ) -> anyhow::Result<
+            Option<Box<dyn crate::device_session::ArmedSession>>,
+        >,
+    ) -> anyhow::Result<Option<crate::linux_backend::ArmedActivation>> {
+        self.armed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.scenario == "auth-refusal" {
+            anyhow::bail!("authorization refused in fixture");
+        }
+        Ok(Some(crate::linux_backend::ArmedActivation {
+            device: device.clone(),
+            session: Box::new(PtySession {
+                scenario: self.scenario.clone(),
+                transferred: self.transferred.clone(),
+            }),
+        }))
+    }
+
+    fn media_details(
+        &mut self,
+        _snapshot: &raven_flash_core::MediaSnapshot,
+        _request: raven_flash_core::MediaDetailRequest,
+        _cancel: &raven_flash_core::CancelToken,
+    ) -> Result<raven_flash_core::MediaDetailResponse, raven_flash_core::MediaError> {
+        Err(raven_flash_core::MediaError::Unsupported(
+            "media preview not used in PTY flow fixture".into(),
+        ))
+    }
+}
+
+impl crate::device_session::ArmedSession for PtySession {
+    fn send_ready(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn wait_activation(&mut self) -> anyhow::Result<crate::device_session::ActivationOutcome> {
+        if self.scenario == "helper-disconnect" {
+            anyhow::bail!("simulated helper disconnect");
+        }
+        use crate::device_session::{ActivationObserver, ActivationOutcome, TerminalObserver};
+        let mut observer = TerminalObserver;
+        observer.flush_pending()?;
+        let key = observer.read_key()?;
+        Ok(match key.code {
+            KeyCode::Enter => ActivationOutcome::Activated,
+            KeyCode::Esc => ActivationOutcome::Cancelled,
+            _ => ActivationOutcome::Key(key),
+        })
+    }
+
+    fn transfer(
+        &mut self,
+        device: &Device,
+        image: &raven_flash_core::FlashImage,
+        _cancel: &AtomicBool,
+        report: &mut dyn FnMut(raven_flash_core::FlashProgress),
+    ) -> anyhow::Result<()> {
+        assert_eq!(device.path, "/dev/testcard");
+        assert!(!image.bytes.is_empty());
+        self.transferred
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.scenario == "transfer-fail" {
+            anyhow::bail!("simulated helper disconnect during verification");
+        }
+        let total = image.bytes.len() as u64;
+        for stage in [
+            raven_flash_core::FlashStage::Writing,
+            raven_flash_core::FlashStage::Flushing,
+            raven_flash_core::FlashStage::ReadingBack,
+            raven_flash_core::FlashStage::Complete,
+        ] {
+            report(raven_flash_core::FlashProgress {
+                stage,
+                done: total,
+                total,
+                bytes_per_second: 4.0 * 1_048_576.0,
+                eta_seconds: 0.0,
+                message: None,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[test]
 fn terminal_survives_helper_exit() {
-    use super::super::{TerminalModes, Worker, finish_worker, run_loop};
-    use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+    use super::super::{TerminalModes, run_loop_with_backend};
+    use rustix::termios::{tcgetattr, tcsetattr};
     use std::io;
+    use std::sync::atomic::AtomicUsize;
 
     if std::env::var_os("RAVEN_TEST_PTY_CHILD").is_none() {
         let output = std::process::Command::new("python3")
@@ -576,78 +676,51 @@ fn terminal_survives_helper_exit() {
         return;
     }
 
-    let device = Device::synthetic("testcard", "Simulated", "Reader", 16 << 30, &[]);
-    if std::env::var_os("RAVEN_TEST_CONFIRM_CHILD").is_some() {
-        let answer = crate::device_session::confirm(&device).unwrap();
-        if answer.is_none() {
-            std::process::exit(2);
-        }
-        assert_eq!(answer.as_deref(), Some("/dev/testcard"));
-        return;
-    }
+    let scenario = std::env::var("RAVEN_TEST_PTY_SCENARIO").unwrap_or_else(|_| "happy".into());
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    let armed = Arc::new(AtomicUsize::new(0));
+    let transferred = Arc::new(AtomicUsize::new(0));
+    let mut backend = PtyBackend {
+        device: Device::synthetic("testcard", "Simulated", "Reader", 16 << 30, &[]),
+        scenario: scenario.clone(),
+        armed: armed.clone(),
+        transferred: transferred.clone(),
+    };
     let shell = tcgetattr(io::stdin()).unwrap();
     let mut terminal = ratatui::try_init().unwrap();
     let modes = TerminalModes {
         shell,
         dashboard: tcgetattr(io::stdin()).unwrap(),
     };
-    let answer = modes
-        .handoff(&mut terminal, || {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tui::app::tests::terminal_survives_helper_exit",
-                    "--nocapture",
-                ])
-                .env("RAVEN_TEST_CONFIRM_CHILD", "1")
-                .status()
-                .unwrap()
-        })
-        .unwrap();
-    if answer.code() == Some(2) {
-        ratatui::restore();
-        return;
-    }
-    assert!(answer.success());
-    let mut app = base_app();
-    app.take_discovery_request();
-    let image = PathBuf::from("synthetic.img");
-    app.begin_deploy(DeployRequest {
-        image: image.clone(),
-        overlays: vec![],
-        deletions: Vec::new(),
-        output: None,
-        flash: true,
-        device: Some(device),
-    });
-    // Consume the request here: this test must never run the transfer pipeline.
-    assert!(app.take_worker_request().is_some());
-    let reset = modes.shell.clone();
-    let worker = Worker {
-        receiver: std::sync::mpsc::channel().1,
-        cancel: Arc::new(AtomicBool::new(false)),
-        owns_session: true,
-        handle: Some(std::thread::spawn(move || {
-            tcsetattr(io::stdin(), OptionalActions::Now, &reset).unwrap();
-        })),
-    };
-    finish_worker(worker, &modes).unwrap();
-    app.finish_deploy(Ok(DeployResult {
-        image_path: image,
-        composed: None,
-        flashed: true,
-        image_sha256: "a".repeat(64),
-        image_size: 512,
-        overlay_operations: 0,
-        verified_bytes: 0,
-        writing_seconds: 0.0,
-        flushing_seconds: 0.0,
-        verification_seconds: 0.0,
-        total_seconds: 0.0,
-    }));
-    run_loop(&mut terminal, &mut app, &modes).unwrap();
+    let result = run_loop_with_backend(&mut terminal, &mut app, &modes, &mut backend);
+    let _ = tcsetattr(
+        io::stdin(),
+        rustix::termios::OptionalActions::Now,
+        &modes.shell,
+    );
     ratatui::restore();
+    result.unwrap();
+    assert_eq!(armed.load(Ordering::SeqCst), 1, "scenario {scenario}");
+    if scenario == "happy" || scenario == "transfer-fail" {
+        assert_eq!(transferred.load(Ordering::SeqCst), 1, "scenario {scenario}");
+    } else {
+        assert_eq!(transferred.load(Ordering::SeqCst), 0, "scenario {scenario}");
+    }
     assert!(app.should_quit);
+    if scenario == "happy" {
+        let last = app.last_result.as_deref().unwrap_or_default();
+        assert!(last.contains("Destination: /dev/testcard"), "{last}");
+        assert!(last.contains("All writes flushed"), "{last}");
+    }
+    if scenario == "transfer-fail" {
+        let last = app.last_result.as_deref().unwrap_or_default();
+        assert!(
+            last.contains("simulated helper disconnect during verification"),
+            "{last}"
+        );
+    }
 }
 
 #[test]
@@ -957,17 +1030,16 @@ fn repeat_and_release_never_authorize_a_card_write() {
     assert!(app.take_worker_request().is_none());
 
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
-    type_text(&mut app, "/dev/sdc");
-    let mut repeat = key(KeyCode::Enter);
-    repeat.kind = KeyEventKind::Repeat;
-    app.on_key(repeat);
-    let mut release = key(KeyCode::Enter);
-    release.kind = KeyEventKind::Release;
-    app.on_key(release);
-    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.modal.is_none());
+    assert!(app.pending_flash_intent.is_none());
     assert!(app.take_worker_request().is_none());
     assert_eq!(app.screen, Screen::Main);
+    // One fresh helper-observed activation creates exactly one request.
+    assert!(app.arm_single_action().is_some());
+    assert!(app.activate_armed_flash());
+    assert!(app.take_worker_request().is_some());
+    assert!(!app.activate_armed_flash(), "activation is single-use");
+    assert!(app.take_worker_request().is_none());
 }
 
 #[test]
@@ -1482,12 +1554,8 @@ fn flash_activation_is_fresh_single_use_and_invalidated_by_changes() {
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
     assert!(app.modal.is_none());
-    app.set_focus(ControlId::Flash);
-    press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
-    assert!(app.pending_flash_intent.is_some());
-    assert!(app.take_worker_request().is_none());
-    app.confirm_authorized(card.path.clone());
+    assert!(app.arm_single_action().is_some());
+    assert!(app.activate_armed_flash());
     let request = app.take_worker_request().expect("one request");
     assert_eq!(request.device.as_ref().unwrap().path, "/dev/sdc");
     assert!(app.pending_flash_intent.is_none());
@@ -1500,18 +1568,13 @@ fn flash_activation_is_fresh_single_use_and_invalidated_by_changes() {
     swapped.set_devices(vec![card.clone()], None);
     swapped.set_focus(ControlId::DeviceList);
     press(&mut swapped, KeyCode::Enter);
-    swapped.set_focus(ControlId::Flash);
-    press(&mut swapped, KeyCode::Enter);
+    assert!(swapped.arm_single_action().is_some());
     let mut changed = card.clone();
     changed.mounted.push("/media/user/CARD".into());
     swapped.set_devices(vec![changed], None);
     swapped.selected_device = Some(card.clone());
-    swapped.confirm_authorized(card.path.clone());
+    assert!(!swapped.activate_armed_flash());
     assert!(swapped.take_worker_request().is_none());
-    assert!(matches!(
-        swapped.modal,
-        Some(Modal::ConfirmDevice { ref error, .. }) if error.is_some()
-    ));
     press(&mut swapped, KeyCode::Esc);
 
     // Image swap invalidates a pending activation.
@@ -1521,12 +1584,10 @@ fn flash_activation_is_fresh_single_use_and_invalidated_by_changes() {
     image_swap.set_devices(vec![card.clone()], None);
     image_swap.set_focus(ControlId::DeviceList);
     press(&mut image_swap, KeyCode::Enter);
-    image_swap.set_focus(ControlId::Flash);
-    press(&mut image_swap, KeyCode::Enter);
+    assert!(image_swap.arm_single_action().is_some());
     image_swap.select_image(other_image);
-    image_swap.confirm_authorized(card.path);
+    assert!(!image_swap.activate_armed_flash());
     assert!(image_swap.take_worker_request().is_none());
-    press(&mut image_swap, KeyCode::Esc);
 }
 
 #[test]
@@ -1548,9 +1609,9 @@ fn full_simulated_workflow_is_mock_only_and_resets_destination() {
     app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.focus(), ControlId::Flash);
-    press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
-    app.confirm_authorized("/dev/sdc".into());
+    assert!(app.modal.is_none());
+    assert!(app.arm_single_action().is_some());
+    assert!(app.activate_armed_flash());
     let request = app
         .take_worker_request()
         .expect("one fake deployment request");
@@ -1761,4 +1822,62 @@ fn draft_edits_are_separate_from_loaded_image_and_deployment() {
     assert!(app.pending_worker.is_none());
     assert!(app.take_worker_request().is_none());
     assert!(app.take_discovery_request().is_none());
+}
+
+#[test]
+fn media_inspector_discards_stale_and_replaced_snapshots() {
+    let mut snapshot = raven_flash_core::MediaSnapshot::synthetic(
+        "sdc",
+        "Fixture",
+        "Reader",
+        16 << 30,
+        raven_flash_core::MediaKind::UsbCardReader,
+    );
+    let mut partition =
+        raven_flash_core::PartitionSnapshot::new("/dev/sdc1", Some(1), 0, 1024, 512).unwrap();
+    partition.filesystem = Some("ufs".into());
+    snapshot.partitions = vec![partition];
+    let mut app = base_app();
+    app.apply_media_snapshots(vec![snapshot.clone()], None);
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    let (generation, target, _) = app.take_media_detail_request().expect("files request");
+
+    // Replacement at the same path closes the inspector and discards old data.
+    let mut replacement = snapshot.clone();
+    replacement.identity.disk_sequence = Some(7);
+    replacement.generation = 9;
+    app.apply_media_snapshots(vec![replacement], None);
+    assert!(app.modal.is_none());
+    assert!(app.media_detail.is_none());
+    assert!(app.notice.as_deref().unwrap().contains("inspector closed"));
+    let late = raven_flash_core::MediaDetailResponse::Files(raven_flash_core::DirectoryListing {
+        partition_index: 1,
+        path: "/".into(),
+        filesystem: "ufs".into(),
+        entries: vec![raven_flash_core::DirectoryEntry {
+            name: "REPLACEMENT".into(),
+            kind: raven_flash_core::EntryKind::File,
+            size_bytes: Some(1),
+            mode: Some(0o644),
+            link_target: None,
+        }],
+        truncated: false,
+    });
+    app.apply_media_detail(generation, &target.path, Ok(late));
+    assert!(app.media_detail.is_none());
+
+    // Removal while a Files preview is pending closes and clears it once.
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    assert!(app.take_media_detail_request().is_some());
+    app.apply_media_snapshots(Vec::new(), None);
+    assert!(app.modal.is_none());
+    assert!(app.media_detail.is_none());
+    assert!(app.notice.as_deref().unwrap().contains("inspector closed"));
+    assert!(app.take_media_detail_request().is_none());
 }

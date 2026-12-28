@@ -107,8 +107,10 @@ overlays, shared Cargo caches, rustup and host packages are left alone.
 Runtime dependencies of the release executable: a compatible 64-bit Linux
 system with glibc, `libgcc_s.so.1`, `libblkid.so.1`, procfs, sysfs, udev data under `/run/udev`,
 and Linux 5.16 or later (disk sequence ioctls). Launch `raven-flash` as your
-normal user. Press `r` on the dashboard to authorize a blocked card through
-`sudo`. A physical write requires a separate exact-path confirmation.
+normal user. Destination inventory updates automatically. Select one card and
+press the displayed Flash action once; the privileged helper independently
+observes that activation on the terminal. There is no typed device path or
+second confirmation prompt.
 
 ## Quick start
 
@@ -140,7 +142,7 @@ raven-flash list
 The TUI uses the same presentation language as RavenBSD `rtop` and Raven
 Setup: palette from `raven-theme`, `ratatui-glamour` rounded gradient panels,
 powerline title segments, gradient section rules, meters and Yes/No buttons.
-The interactive TUI has two Glamour tabs: **Flash** for choosing a verified image and one explicit destination, and **Customise** for ordered overlays, reversible guest deletions, output naming and saving a newly verified copy. Browsers and inspectors are contextual popups. Destination inventory updates automatically; there is no manual refresh button. A saved copy is selected on Flash without replaying its overlays. Current physical confirmation still requires the exact device path in the privileged helper; replacing that gate with single-action consent remains blocked by the documented safety review.
+The interactive TUI has two Glamour tabs: **Flash** for choosing a verified image and one explicit destination, and **Customise** for ordered overlays, reversible guest deletions, output naming and saving a newly verified copy. Browsers and inspectors are contextual popups. Destination inventory updates automatically; there is no manual refresh button. A saved copy is selected on Flash without replaying its overlays. Physical flashing uses one explicit activation of the displayed Flash action: the privileged helper independently observes the terminal key while the warning and exact path are shown, and no typed path or repeated confirmation prompt is used. The read-only media inspector includes backend-loaded bounded Files listings and file previews for supported FAT and UFS media.
 
 See [docs/cli.md](docs/cli.md), [docs/overlays.md](docs/overlays.md),
 [docs/composition.md](docs/composition.md),

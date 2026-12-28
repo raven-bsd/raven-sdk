@@ -13,19 +13,37 @@ Unit tests live in separate `<name>_ut.rs` files next to their modules. No test
 discovers live storage devices or opens physical devices. Synthetic devices are
 used everywhere, including TUI tests.
 
-The terminal regression test uses Python 3's standard library to drive a private
-pseudo-terminal. It exercises confirmation in a separate process, simulates a
-helper resetting terminal input on exit, and checks Enter, Esc and shell mode
-restoration. It requires neither sudo nor a card reader.
+The terminal regression tests use Python 3's standard library to drive private
+pseudo-terminals. One exercises the complete open → select → Flash → simulated
+write path plus auth refusal, helper disconnect, cancellation and verification
+failure through a fake backend/session; another verifies that the helper flushes
+queued repeats and independently observes a fresh activation key. They simulate
+helper exit and terminal input reset, then check Enter, Esc, quit and shell mode
+restoration. They require neither sudo nor a card reader.
 
 ## Coverage
 
 - **Migrated flasher safety regressions** (`raven-flash-core/src/linux_ut.rs`)
-  — exact-path confirmation, protected host/swap/layered mounts, desktop unmount
-  planning only for the confirmed card, multi-slot reader identity rules,
-  refusal of fixed/ambiguous readers and internal/NAS/SAN storage, recursive
+  — protected host/swap/layered mounts, desktop unmount planning only for the
+  confirmed card, multi-slot reader identity rules, refusal of
+  fixed/ambiguous readers and internal/NAS/SAN storage, recursive
   backing-storage protection, identity/removal invalidation, preparation stops
-  on replacement/remount/busy filesystem.
+  on replacement/remount/busy filesystem and authorization bound to the full
+  media and mount snapshot.
+- **Single-action activation and scoped session**
+  (`tools/raven-flash/src/device_session_ut.rs`, `device_session_ut.py`) —
+  independent terminal key observation, flush of queued/held repeats, forwarded
+  navigation keys, cancellation, forged pipe message, tampered/truncated
+  snapshot, stale media, pre-write disconnect, display loss after writing
+  starts, failed helper exit, non-interactive helper rejection and an ordered
+  mounted/unmounted mock check trace with one authorization/session.
+- **Media preview** (`crates/raven-flash-core/src/media_ut.rs`,
+  `simulated_ut.rs`, `tools/raven-flash/src/tui/render_ut.rs`) — bounded FAT and
+  UFS fixture listings/file previews, traversal/symlink/invalid-bound rejection,
+  simulated backend identity/removal/cancellation invalidation, Linux snapshot
+  revalidation before/after explicit preview, Files-tab directory navigation,
+  file preview, partition switch and stale-inspector close without mounts,
+  writes or automatic authorization.
 - **Transfer** (`transfer_ut.rs`) — capacity checks, tail preservation,
   removal/write/flush failures, read-back mismatches, short writes, phase order.
 - **Raven image** (`raven-image/src/*_ut.rs`) — path normalization, FAT BPB
@@ -51,22 +69,23 @@ restoration. It requires neither sudo nor a card reader.
 - **TUI state** (`tui/app_ut.rs`) — browser enumeration only of opened
   directories, parent navigation, direct path entry, errors/cancellation,
   image selection, overlay add/remove/reorder, plan recomputation, preview
-  navigation, conflict blocking, exact device selection and confirmation,
-  wrong-path/empty-Enter/Escape cancellation, no automatic device selection,
-  automatic inventory updates without preselecting or clearing matching
-  identity, async image verification/generation rejection, async plan
+  navigation, conflict blocking, explicit device selection, single-action
+  binding and invalidation, cancellation without write, no automatic device
+  selection, automatic inventory updates without preselecting or clearing
+  matching identity, async image verification/generation rejection, async plan
   generation rejection, deletion staging/undo/export/source scoping, fresh
   Flash activation invalidation, progress stages, pre-write cancellation vs
   write-phase refusal, dedicated result/Flash another/safe-removal rules,
-  help/diagnostics/inspector scrolling, output editing/clearing and quit modal
-  default No.
+  media inspector stale/replacement invalidation, help/diagnostics/inspector
+  scrolling, output editing/clearing, quit modal default No and the complete
+  private-PTY fake-session flow.
 - **TUI rendering** (`tui/render_ut.rs`) — rtop palette constants, rounded
   glamour shell, powerline title, gradient slash rules, Yes/No selected button
   styling/underline, modal content, browser/preview/progress/diagnostics/help
-  content, Glamour classic tabs, media inspector tabs, filesystem/change
-  popups, filtered search and text/binary inspection, progress fire-gradient
-  meter, result screen, sanitized control characters, ASCII mode and small
-  terminal sizes.
+  content, Glamour classic tabs, media inspector tabs and backend-loaded
+  Files listings/previews, filesystem/change popups, filtered search and
+  text/binary inspection, progress fire-gradient meter, result screen,
+  sanitized control characters, ASCII mode and small terminal sizes.
 
 ## Real release image test
 
@@ -103,7 +122,7 @@ SDK today. See
 
 The redesigned UI tests cover Glamour tabs, browser history and sanitization,
 async image verification with stale-generation rejection, asynchronous overlay
-planning, verified save selection, result-screen safe-removal rules, media
-inspector tabs, deletion staging/undo/export, unified text/binary change
-inspection, and delayed-sync transfer progress. All such tests use synthetic
-media, fixtures and private PTYs only.
+planning, verified save selection, result-screen safe-removal rules, backend
+media Files listings/previews, deletion staging/undo/export, unified text/binary
+change inspection, delayed-sync transfer progress and single-action terminal
+activation. All such tests use synthetic media, fixtures and private PTYs only.

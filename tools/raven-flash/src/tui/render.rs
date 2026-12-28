@@ -56,7 +56,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         app.screen,
         Screen::Main | Screen::Browser | Screen::Result | Screen::Preview
     );
-    let layout = chrome::WindowLayout::new(canvas, body, show_tabs, show_action);
+    let show_notice = matches!(app.screen, Screen::Main | Screen::Browser | Screen::Preview)
+        && app.notice.is_some();
+    let layout = chrome::WindowLayout::new(canvas, body, show_tabs, show_action, show_notice);
     if let Some(tabs) = layout.tabs {
         chrome::render_tab_strip(buf, tabs, app);
     }
@@ -110,6 +112,18 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         &hints,
         Style::new().fg(theme.muted),
     );
+    if let Some(notice_row) = layout.notice
+        && let Some(notice) = &app.notice
+    {
+        put(
+            buf,
+            notice_row.x,
+            notice_row.y,
+            notice_row.width,
+            &format!(" ! {}", sanitize_controls(notice)),
+            Style::new().fg(theme.warning[1]),
+        );
+    }
     let action = layout.action;
     let body = layout.content;
     if body.height < 1 {
@@ -217,8 +231,12 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
             }
             lines.push(String::new());
             lines.push("Confirmation".into());
-            lines.push("  Helper requires the exact displayed device path.".into());
-            lines.push("  Empty Enter or Escape cancels; wrong paths stay in the dialog.".into());
+            lines.push(
+                "  The privileged helper observes the displayed Flash Enter directly.".into(),
+            );
+            lines.push(
+                "  Selection or navigation never activates; Escape cancels before writing.".into(),
+            );
             lines.push(
                 "  The destination is rechecked before writing; read-back verifies every byte."
                     .into(),
@@ -279,90 +297,6 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
         }
         Modal::ChangeInspect { path, scroll } => {
             super::inspect_change::render_modal(buf, canvas, app, path, *scroll);
-        }
-        Modal::ConfirmDevice {
-            device,
-            input,
-            error,
-        } => {
-            let width = 72.min(canvas.width.saturating_sub(4)).max(24);
-            let height = 12.min(canvas.height.saturating_sub(2)).max(7);
-            let panel = centered_rect(canvas, width, height);
-            let inner = draw_gradient_panel(buf, panel, app);
-            draw_gradient_headline(buf, inner, app, "Confirm destination", 0);
-            let summary = format!(
-                "{}  {}  {}",
-                device.path,
-                device.display_name(),
-                decimal_gb(device.capacity)
-            );
-            put(
-                buf,
-                inner.x + 2,
-                inner.y + 2,
-                inner.width.saturating_sub(4),
-                &summary,
-                Style::new().fg(app.theme.fg).bg(app.theme.overlay),
-            );
-            put(
-                buf,
-                inner.x + 2,
-                inner.y + 3,
-                inner.width.saturating_sub(4),
-                "Writing will erase the selected card.",
-                Style::new().fg(app.theme.warning[1]).bg(app.theme.overlay),
-            );
-            put(
-                buf,
-                inner.x + 2,
-                inner.y + 4,
-                inner.width.saturating_sub(4),
-                "Type the exact device path, or Enter to cancel:",
-                Style::new().fg(app.theme.modal_fg).bg(app.theme.overlay),
-            );
-            let input_style = Style::new().fg(app.theme.fg).bg(app.theme.selected);
-            let input_area = Rect {
-                x: inner.x + 2,
-                y: inner.y + 5,
-                width: inner.width.saturating_sub(4),
-                height: 1,
-            };
-            fill_row(buf, input_area, input_area.y, input_style);
-            put(
-                buf,
-                input_area.x,
-                input_area.y,
-                input_area.width,
-                &format!("{input}{}", glyph(app.ascii, "█", "_")),
-                input_style,
-            );
-            if let Some(error) = error {
-                put(
-                    buf,
-                    inner.x + 2,
-                    inner.y + 6,
-                    inner.width.saturating_sub(4),
-                    error,
-                    Style::new().fg(app.theme.error[1]).bg(app.theme.overlay),
-                );
-            } else {
-                put(
-                    buf,
-                    inner.x + 2,
-                    inner.y + 6,
-                    inner.width.saturating_sub(4),
-                    &format!("Eligible: {}  ·  {}", device.path, mounts_label(device)),
-                    Style::new().fg(app.theme.muted).bg(app.theme.overlay),
-                );
-            }
-            let exact = input == &device.path;
-            draw_modal_buttons(
-                buf,
-                inner,
-                inner.bottom().saturating_sub(2),
-                app,
-                &[("Confirm", exact), ("Cancel", !exact)],
-            );
         }
         Modal::Result {
             success,
@@ -486,7 +420,11 @@ fn render_media_info_modal(
             );
         }
     }
-    let footer = "←→ Tabs   ↑↓ Navigate   Esc Close";
+    let footer = if tab == MediaTab::Files {
+        "←→ Tabs   ↑↓ Select   Enter Open   Backspace Back   Esc Close"
+    } else {
+        "←→ Tabs   ↑↓ Navigate   Esc Close"
+    };
     put(
         buf,
         inner.x + 2,
@@ -495,14 +433,6 @@ fn render_media_info_modal(
         footer,
         Style::new().fg(theme.muted).bg(theme.overlay),
     );
-}
-
-fn mounts_label(device: &raven_flash_core::Device) -> String {
-    if device.mounted.is_empty() {
-        "not mounted".into()
-    } else {
-        format!("unmounts {}", device.mounted.join(", "))
-    }
 }
 
 struct ScrollingModal<'a> {

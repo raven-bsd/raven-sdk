@@ -17,7 +17,7 @@ fn main() {
     if let [option, key] = args.as_slice()
         && matches!(
             option.as_str(),
-            "--unmount-identified-card" | "--probe-card" | "--card-session"
+            "--unmount-identified-card" | "--probe-card" | "--card-activate"
         )
     {
         use std::io::IsTerminal;
@@ -30,7 +30,8 @@ fn main() {
             }
             "--unmount-identified-card" => raven_flash_core::unmount_identified_card(key)
                 .map(|(key, token)| println!("{key}:{token}")),
-            _ => device_session::serve(key),
+            "--card-activate" => device_session::serve_activate(key),
+            _ => unreachable!("internal helper option checked above"),
         };
         if let Err(error) = result {
             eprintln!("{error:#}");

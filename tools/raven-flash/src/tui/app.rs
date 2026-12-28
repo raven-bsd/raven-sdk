@@ -9,7 +9,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use raven_flash_core::{
-    DeployRequest, DeployResult, Device, PipelineProgress, Stage, confirm_destination,
+    DeployRequest, DeployResult, Device, MediaDetailRequest, MediaDetailResponse, MediaError,
+    MediaSnapshot, PipelineProgress, Stage,
 };
 use raven_image::{ImageInfo, OpenedImage, open_image};
 use raven_overlay::{
@@ -265,8 +266,6 @@ pub enum ActionId {
     Preview,
     /// Edit output image location.
     EditOutput,
-    /// Refresh eligible devices.
-    RefreshDevices,
     /// Save customised image.
     Save,
     /// Flash to selected card.
@@ -288,7 +287,6 @@ impl ActionId {
             Self::MoveOverlayDown => ControlId::MoveOverlayDown,
             Self::Preview => ControlId::Preview,
             Self::EditOutput => ControlId::Output,
-            Self::RefreshDevices => return None,
             Self::Save => ControlId::Save,
             Self::Flash => ControlId::Flash,
             Self::Quit => return None,
@@ -390,15 +388,6 @@ pub enum Modal {
         path: String,
         /// Scroll offset.
         scroll: usize,
-    },
-    /// Exact device-path confirmation bound to the selected snapshot.
-    ConfirmDevice {
-        /// Explicitly selected device snapshot.
-        device: Box<Device>,
-        /// Typed input.
-        input: String,
-        /// Inline validation error.
-        error: Option<String>,
     },
     /// Persistent error or completion result until dismissed.
     Result {
@@ -518,6 +507,10 @@ pub struct App {
     state_generation: u64,
     /// One-shot activation captured from the visible enabled Flash control.
     pending_flash_intent: Option<FlashIntent>,
+    /// True while the privileged helper is independently waiting for the Flash key.
+    pub flash_armed: bool,
+    /// Suppress automatic re-arming after the user explicitly cancels activation.
+    single_action_suppressed: bool,
     /// Active filter in the changes popup.
     pub preview_filter: ChangeFilter,
     /// Search text in the changes popup.
@@ -526,6 +519,28 @@ pub struct App {
     pub preview_search_editing: bool,
     /// Whether a nested inspection should return to the filesystem popup.
     pub inspect_from_filesystem: bool,
+    /// Last passive media snapshots aligned with devices.
+    pub media_snapshots: Vec<MediaSnapshot>,
+    /// Explicitly requested read-only media detail result.
+    pub media_detail: Option<Result<MediaDetailResponse, MediaError>>,
+    /// Generation of the explicit media detail request.
+    media_detail_generation: u64,
+    /// Queued explicit media detail request for the backend.
+    media_detail_request: Option<(u64, MediaSnapshot, MediaDetailRequest)>,
+    /// Device path bound to the current media detail request.
+    media_detail_target: Option<String>,
+    /// Device snapshot captured when the read-only media inspector opened.
+    media_inspector_device: Option<Device>,
+    /// Media snapshot captured when the read-only media inspector opened.
+    media_inspector_snapshot: Option<MediaSnapshot>,
+    /// Partition index selected in the Files inspector tab.
+    media_files_partition: u32,
+    /// Current guest directory path in the Files inspector tab.
+    media_files_path: String,
+    /// Highlighted entry in the current Files directory listing.
+    media_files_selected: usize,
+    /// File path currently previewed inside the Files inspector tab.
+    media_files_preview_path: Option<String>,
     /// Per-user browser history and recent images.
     pub history: HistoryStore,
     /// Eligible devices from the last discovery.
@@ -649,10 +664,23 @@ impl App {
             deletion_source: None,
             state_generation: 0,
             pending_flash_intent: None,
+            flash_armed: false,
+            single_action_suppressed: false,
             preview_filter: ChangeFilter::All,
             preview_search: String::new(),
             preview_search_editing: false,
             inspect_from_filesystem: false,
+            media_snapshots: Vec::new(),
+            media_detail: None,
+            media_detail_generation: 0,
+            media_detail_request: None,
+            media_detail_target: None,
+            media_inspector_device: None,
+            media_inspector_snapshot: None,
+            media_files_partition: 1,
+            media_files_path: "/".into(),
+            media_files_selected: 0,
+            media_files_preview_path: None,
             history: HistoryStore::from_default(),
             devices: Vec::new(),
             device_highlight: 0,
@@ -758,6 +786,11 @@ impl App {
 
     /// Switch to a tab and restore its own remembered focus.
     pub fn select_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.pending_flash_intent = None;
+            self.flash_armed = false;
+            self.single_action_suppressed = false;
+        }
         self.tab = tab;
         self.normalize_focus();
     }
@@ -765,6 +798,11 @@ impl App {
     /// Focus a control, switching tabs when necessary.
     pub fn set_focus(&mut self, control: ControlId) {
         self.normalize_focus();
+        if self.focus() != control {
+            self.pending_flash_intent = None;
+            self.flash_armed = false;
+            self.single_action_suppressed = false;
+        }
         if self.visible_controls(self.tab).contains(&control) {
             let tab = self.tab;
             self.assign_focus(tab, control);
@@ -835,13 +873,12 @@ impl App {
         {
             intent.device = device.clone();
         }
-        if let Some(Modal::ConfirmDevice {
-            device: modal_device,
-            ..
-        }) = self.modal.as_mut()
-            && modal_device.path == device.path
+        if self
+            .media_inspector_device
+            .as_ref()
+            .is_some_and(|captured| captured.path == device.path)
         {
-            **modal_device = device;
+            self.media_inspector_device = Some(device.clone());
         }
     }
 
@@ -853,6 +890,7 @@ impl App {
         note: Option<String>,
     ) {
         let existing = self.devices.clone();
+        self.media_snapshots = snapshots.clone();
         let devices = snapshots
             .into_iter()
             .map(|snapshot| {
@@ -886,8 +924,42 @@ impl App {
 
     /// Keep a user's selection only if the entire snapshot still matches uniquely.
     pub fn set_devices(&mut self, devices: Vec<Device>, note: Option<String>) {
+        let inspector_was_open = self.media_inspector_device.is_some();
+        let inspector_match = self.media_inspector_device.as_ref().and_then(|captured| {
+            devices
+                .iter()
+                .find(|device| captured.same_snapshot(device))
+                .cloned()
+        });
+        if inspector_was_open && inspector_match.is_none() {
+            if matches!(self.modal, Some(Modal::MediaInfo { .. })) {
+                self.modal = None;
+                self.notice = Some("Media changed or removed; inspector closed.".into());
+            }
+            self.media_inspector_device = None;
+            self.media_inspector_snapshot = None;
+            self.media_files_preview_path = None;
+        } else if let Some(updated) = inspector_match {
+            self.media_inspector_device = Some(updated);
+            if let Some(snapshot) = &self.media_inspector_snapshot
+                && let Some(updated) = self
+                    .media_snapshots
+                    .iter()
+                    .find(|item| item.same_snapshot(snapshot))
+            {
+                self.media_inspector_snapshot = Some(updated.clone());
+            }
+        }
+        if self.media_inspector_device.is_none() {
+            self.media_detail_generation = self.media_detail_generation.wrapping_add(1);
+            self.media_detail_request = None;
+            self.media_detail = None;
+            self.media_detail_target = None;
+        }
         self.state_generation = self.state_generation.wrapping_add(1);
         self.pending_flash_intent = None;
+        self.flash_armed = false;
+        self.single_action_suppressed = false;
         let retained = self.selected_device.as_ref().and_then(|old| {
             let mut matches = devices
                 .iter()
@@ -1024,6 +1096,8 @@ impl App {
     fn set_image(&mut self, opened: OpenedImage) {
         self.state_generation = self.state_generation.wrapping_add(1);
         self.pending_flash_intent = None;
+        self.flash_armed = false;
+        self.single_action_suppressed = false;
         let previous_digest = self
             .loaded_image
             .as_ref()
@@ -1676,7 +1750,7 @@ impl App {
         } else if !device_fits {
             "selected card is too small for this image".into()
         } else {
-            "review and type the exact device path to confirm".into()
+            "verified image and card ready; press Flash once to activate".into()
         };
         let save_reason = if verifying {
             "image verification in progress".to_owned()
@@ -1759,12 +1833,6 @@ impl App {
                 hint: "empty path means flash-only composition for overlays".into(),
             },
             ActionItem {
-                id: ActionId::RefreshDevices,
-                label: "Refresh and unmount SD card".into(),
-                enabled: true,
-                hint: "unmount the selected or sole eligible SD card and rescan".into(),
-            },
-            ActionItem {
                 id: ActionId::Save,
                 label: "Save customised image".into(),
                 enabled: save_enabled,
@@ -1825,9 +1893,11 @@ impl App {
                 };
                 self.state_generation = self.state_generation.wrapping_add(1);
                 self.pending_flash_intent = None;
+                self.flash_armed = false;
+                self.single_action_suppressed = false;
                 self.selected_device = Some(device.clone());
                 self.notice = Some(format!(
-                    "Selected {} ({}). Choose Flash to confirm.",
+                    "Selected {} ({}). Press Flash to activate.",
                     device.path,
                     device.display_name()
                 ));
@@ -1842,7 +1912,10 @@ impl App {
             }
             ControlId::Flash => {
                 if self.action_enabled(ActionId::Flash) {
-                    self.begin_device_confirmation();
+                    self.pending_flash_intent = None;
+                    self.flash_armed = false;
+                    self.single_action_suppressed = false;
+                    self.notice = Some("Preparing reviewed Flash activation...".into());
                 }
             }
             ControlId::OverlayList | ControlId::AddOverlay => {
@@ -1902,10 +1975,7 @@ impl App {
 
     pub(super) fn card_session_failed(&mut self, reason: String) {
         self.pending_flash_intent = None;
-        self.set_devices(
-            Vec::new(),
-            Some("Press r to refresh before selecting a card.".into()),
-        );
+        self.set_devices(Vec::new(), None);
         self.tab = Tab::Flash;
         self.set_focus(ControlId::DeviceList);
         self.result_scroll = 0;
@@ -1914,7 +1984,7 @@ impl App {
             title: "Cannot confirm card".into(),
             lines: vec![
                 reason,
-                "Nothing was written. Press Esc, then r to refresh.".into(),
+                "Nothing was written. Close this dialog and select a card again after discovery refreshes.".into(),
             ],
         });
     }
@@ -1929,25 +1999,41 @@ impl App {
         matches.next().is_none().then(|| current.clone())
     }
 
-    fn begin_device_confirmation(&mut self) {
-        if self.selected_device.is_none() {
-            self.notice = Some("select a destination card first".into());
-            return;
+    /// Whether the visible dashboard is ready to arm the reviewed helper.
+    pub fn ready_for_single_action(&self) -> bool {
+        if self.single_action_suppressed
+            || self.flash_armed
+            || self.screen != Screen::Main
+            || self.tab != Tab::Flash
+            || self.focus() != ControlId::Flash
+            || self.modal.is_some()
+            || self.progress.is_some()
+            || self.result.is_some()
+            || self.pending_worker.is_some()
+            || self.image_verification_pending()
+        {
+            return false;
         }
         let Some(device) = self.unique_selected_device() else {
-            self.selected_device = None;
-            self.notice = Some("selected destination changed; select it again".into());
-            return;
+            return false;
         };
-        let Some(info) = self.image_info().cloned() else {
-            self.notice = Some("open a verified image first".into());
-            return;
-        };
-        if !(info.verification.deployable() && self.pending_flash_intent.is_none()) {
-            self.notice = Some("image is not deployable".into());
-            return;
+        self.image_info()
+            .is_some_and(|info| info.verification.deployable() && device.capacity >= info.size)
+    }
+
+    /// Bind one arm attempt to the displayed verified image and destination.
+    pub fn arm_single_action(&mut self) -> Option<Device> {
+        if !self.ready_for_single_action() {
+            return None;
         }
-        self.selected_device = Some(device.clone());
+        if let Some(intent) = &self.pending_flash_intent {
+            return Some(intent.device.clone());
+        }
+        let device = self.unique_selected_device()?;
+        let info = self.image_info()?.clone();
+        if !(info.verification.deployable() && device.capacity >= info.size) {
+            return None;
+        }
         self.pending_flash_intent = Some(FlashIntent {
             generation: self.state_generation,
             device: device.clone(),
@@ -1955,103 +2041,69 @@ impl App {
             image_sha256: info.sha256.clone(),
             image_size: info.size,
         });
-        self.modal = Some(Modal::ConfirmDevice {
-            device: Box::new(device),
-            input: String::new(),
-            error: None,
-        });
+        Some(device)
     }
 
-    fn set_confirm_error(&mut self, message: String) {
-        if let Some(Modal::ConfirmDevice {
-            device,
-            input,
-            error,
-            ..
-        }) = self.modal.as_mut()
-        {
-            *error = Some(message);
-            let _ = (device, input);
-        }
+    /// Mark the trusted helper as armed and waiting for the physical key.
+    pub fn mark_flash_armed(&mut self) {
+        self.flash_armed = true;
+        self.notice = None;
     }
 
-    /// Validate the literal response from the authorized terminal dialog
-    /// through the same selection and exact-path checks as the local dialog.
-    pub(super) fn confirm_authorized(&mut self, typed: String) {
-        if let Some(Modal::ConfirmDevice { input, .. }) = &mut self.modal {
-            *input = typed;
-            self.confirm_device();
-        }
+    /// Explicit cancellation by the user before any write.
+    pub fn cancel_armed_flash(&mut self) {
+        self.pending_flash_intent = None;
+        self.flash_armed = false;
+        self.single_action_suppressed = true;
+        self.notice = Some("Flash cancelled; destination retained.".into());
     }
 
-    fn confirm_device(&mut self) {
-        let Some(Modal::ConfirmDevice { device, input, .. }) = self.modal.as_ref() else {
-            return;
+    /// A non-activation key observed by the helper is handled by the TUI.
+    pub fn handle_forwarded_key(&mut self, key: KeyEvent) {
+        self.pending_flash_intent = None;
+        self.flash_armed = false;
+        self.on_key(key);
+    }
+
+    /// Consume the helper-observed activation once and begin deployment.
+    pub fn activate_armed_flash(&mut self) -> bool {
+        let Some(intent) = self.pending_flash_intent.take() else {
+            return false;
         };
-        let expected = device.as_ref().clone();
-        let input = input.clone();
-        if input.is_empty() {
-            // Plain Enter cancels without changing anything.
-            self.pending_flash_intent = None;
-            self.modal = None;
-            self.notice = Some("Cancelled; nothing was written.".into());
-            return;
-        }
-        let Some(current) = self.devices.iter().find_map(|candidate| {
-            (candidate.path == expected.path && expected.same_snapshot(candidate))
-                .then(|| candidate.clone())
-        }) else {
-            self.set_confirm_error("selected card disappeared".into());
-            return;
-        };
-        let Some(intent) = self.pending_flash_intent.clone() else {
-            self.set_confirm_error("activation expired; cancel and press Flash again".into());
-            return;
-        };
-        let image_still_matches = self.image_info().is_some_and(|info| {
+        self.flash_armed = false;
+        self.single_action_suppressed = false;
+        let current_device = self.unique_selected_device();
+        let image_matches = self.image_info().is_some_and(|info| {
             info.path == intent.image_path
                 && info.sha256 == intent.image_sha256
                 && info.size == intent.image_size
                 && info.verification.deployable()
         });
-        if intent.generation != self.state_generation
-            || !intent.device.same_snapshot(&current)
-            || !image_still_matches
-        {
-            self.pending_flash_intent = None;
-            self.set_confirm_error(
-                "displayed image or destination changed; activation invalidated".into(),
+        let device_matches = current_device.is_some_and(|device| {
+            device.path == intent.device.path
+                && device.capacity == intent.device.capacity
+                && device.disk_seq == intent.device.disk_seq
+                && device.serial == intent.device.serial
+                && device.mounted == intent.device.mounted
+                && device.partitions == intent.device.partitions
+                && device.authorized_identity() == intent.device.authorized_identity()
+        });
+        if intent.generation != self.state_generation || !image_matches || !device_matches {
+            self.notice = Some(
+                "Displayed image or destination changed; Flash activation invalidated.".into(),
             );
-            return;
+            return false;
         }
-        let typed = format!("{input}\n");
-        match confirm_destination(&typed, &self.devices) {
-            Ok(Some(device))
-                if device.path == expected.path && expected.same_snapshot(&current) =>
-            {
-                let request = DeployRequest {
-                    image: intent.image_path.clone(),
-                    overlays: Vec::new(),
-                    deletions: Vec::new(),
-                    output: None,
-                    flash: true,
-                    device: Some(current),
-                };
-                self.pending_flash_intent = None;
-                self.modal = None;
-                self.begin_deploy(request);
-            }
-            Ok(Some(_)) => {
-                self.set_confirm_error("path does not match the selected card".into());
-            }
-            Ok(None) => {
-                self.modal = None;
-                self.notice = Some("Cancelled; nothing was written.".into());
-            }
-            Err(reason) => {
-                self.set_confirm_error(reason.to_string());
-            }
-        }
+        let request = DeployRequest {
+            image: intent.image_path,
+            overlays: Vec::new(),
+            deletions: Vec::new(),
+            output: None,
+            flash: true,
+            device: Some(intent.device),
+        };
+        self.begin_deploy(request);
+        true
     }
 
     fn begin_deploy(&mut self, request: DeployRequest) {
@@ -2529,47 +2581,374 @@ impl App {
         lines
     }
 
-    /// Read-only media inspector lines for the highlighted destination.
+    /// Snapshot corresponding to the highlighted destination.
+    pub fn highlighted_media_snapshot(&self) -> Option<MediaSnapshot> {
+        let device = self.devices.get(self.device_highlight)?;
+        if let Some(snapshot) = self.media_snapshots.iter().find(|snapshot| {
+            snapshot.path == device.path
+                && snapshot.identity.disk_sequence == Some(device.disk_seq)
+                && snapshot.capacity_bytes == Some(device.capacity)
+        }) {
+            return Some(snapshot.clone());
+        }
+        let mut snapshot = MediaSnapshot::synthetic(
+            &device.name,
+            &device.vendor,
+            &device.model,
+            device.capacity,
+            raven_flash_core::MediaKind::Unknown,
+        );
+        snapshot.path = device.path.clone();
+        snapshot.transport = Some(device.transport.clone());
+        snapshot.identity.serial = Some(device.serial.clone());
+        snapshot.identity.disk_sequence = Some(device.disk_seq);
+        snapshot.mounts = device
+            .mounted
+            .iter()
+            .map(|point| raven_flash_core::MountRecord {
+                device_path: device.path.clone(),
+                mount_point: point.clone(),
+                mount_id: None,
+                file_system: None,
+                read_only: None,
+            })
+            .collect();
+        snapshot.mount_state = raven_flash_core::MountState::from_points(device.mounted.clone());
+        snapshot.partitions = device
+            .partitions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, partition)| {
+                let mut row = raven_flash_core::PartitionSnapshot::new(
+                    partition.path.clone(),
+                    Some(index as u32 + 1),
+                    partition.start_lba,
+                    partition.sectors,
+                    512,
+                )
+                .ok()?;
+                row.filesystem = Some(partition.signature.clone());
+                Some(row)
+            })
+            .collect();
+        Some(snapshot)
+    }
+
+    fn invalidate_media_detail(&mut self) {
+        self.media_detail_generation = self.media_detail_generation.wrapping_add(1);
+        self.media_detail_request = None;
+        self.media_detail = None;
+        self.media_detail_target = None;
+    }
+
+    /// Open the read-only inspector bound to the highlighted device snapshot.
+    pub fn open_media_inspector(&mut self) {
+        let Some(device) = self.devices.get(self.device_highlight).cloned() else {
+            self.notice = Some("Highlight a destination card first.".into());
+            return;
+        };
+        let Some(snapshot) = self.highlighted_media_snapshot() else {
+            self.notice = Some("No media snapshot is available for this card.".into());
+            return;
+        };
+        self.media_inspector_device = Some(device);
+        self.media_files_partition = snapshot
+            .partitions
+            .iter()
+            .filter(|partition| partition.index.is_some())
+            .max_by_key(|partition| partition.size_bytes)
+            .and_then(|partition| partition.index)
+            .unwrap_or(1);
+        self.media_files_path = "/".into();
+        self.media_files_selected = 0;
+        self.media_files_preview_path = None;
+        self.media_inspector_snapshot = Some(snapshot);
+        self.invalidate_media_detail();
+        self.modal = Some(Modal::MediaInfo {
+            tab: MediaTab::Overview,
+            scroll: 0,
+        });
+    }
+
+    fn close_media_inspector(&mut self) {
+        self.modal = None;
+        self.media_inspector_device = None;
+        self.media_inspector_snapshot = None;
+        self.media_files_path = "/".into();
+        self.media_files_selected = 0;
+        self.media_files_preview_path = None;
+        self.invalidate_media_detail();
+    }
+
+    fn queue_media_detail(&mut self, request: MediaDetailRequest) {
+        let fallback = self.highlighted_media_snapshot();
+        let Some(snapshot) = self
+            .media_inspector_snapshot
+            .clone()
+            .or_else(|| fallback.clone())
+        else {
+            self.media_detail = Some(Err(MediaError::NotFound(
+                "no highlighted media snapshot".into(),
+            )));
+            return;
+        };
+        self.media_detail_generation = self.media_detail_generation.wrapping_add(1);
+        self.media_detail_request = None;
+        self.media_detail_target = Some(snapshot.path.clone());
+        self.media_detail = None;
+        self.media_detail_request = Some((self.media_detail_generation, snapshot, request));
+    }
+
+    /// Explicitly request the bounded read-only file listing for the Files tab.
+    pub fn request_media_files_preview(&mut self) {
+        let partition_index = self.media_files_partition;
+        let path = self.media_files_path.clone();
+        self.media_files_preview_path = None;
+        self.queue_media_detail(MediaDetailRequest::ListFiles {
+            partition_index,
+            path,
+            max_entries: None,
+        });
+    }
+
+    /// Take one queued explicit media detail request.
+    pub fn take_media_detail_request(
+        &mut self,
+    ) -> Option<(u64, MediaSnapshot, MediaDetailRequest)> {
+        self.media_detail_request.take()
+    }
+
+    /// Apply an explicit media detail result only if it matches the live target.
+    pub fn apply_media_detail(
+        &mut self,
+        generation: u64,
+        path: &str,
+        result: Result<MediaDetailResponse, MediaError>,
+    ) {
+        let target_matches = if let Some(snapshot) = &self.media_inspector_snapshot {
+            snapshot.path == path
+        } else {
+            self.devices
+                .get(self.device_highlight)
+                .is_some_and(|device| device.path == path)
+        };
+        if generation != self.media_detail_generation
+            || self.media_detail_target.as_deref() != Some(path)
+            || !target_matches
+        {
+            return;
+        }
+        if let Ok(MediaDetailResponse::Files(listing)) = &result {
+            self.media_files_path = listing.path.clone();
+            self.media_files_partition = listing.partition_index;
+            self.media_files_selected = self
+                .media_files_selected
+                .min(listing.entries.len().saturating_sub(1));
+            self.media_files_preview_path = None;
+        }
+        self.media_detail = Some(result);
+    }
+
+    fn media_inspector_partitions(&self) -> Vec<u32> {
+        let Some(snapshot) = &self.media_inspector_snapshot else {
+            return vec![self.media_files_partition];
+        };
+        let mut indices: Vec<u32> = snapshot
+            .partitions
+            .iter()
+            .filter_map(|partition| partition.index)
+            .collect();
+        if indices.is_empty() {
+            indices.push(self.media_files_partition);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Read-only media inspector lines for the captured destination snapshot.
     pub fn media_info_lines(&self, tab: MediaTab) -> Vec<String> {
-        let Some(device) = self.devices.get(self.device_highlight) else {
+        let device = self
+            .media_inspector_device
+            .as_ref()
+            .or_else(|| self.devices.get(self.device_highlight));
+        let Some(device) = device else {
             return vec!["No eligible destination highlighted.".into()];
         };
+        let snapshot = self.media_inspector_snapshot.as_ref();
         match tab {
             MediaTab::Overview => {
-                let media_type = if device.name.starts_with("mmcblk") {
-                    "SD card"
-                } else {
-                    "Removable flash media"
+                let vendor = snapshot
+                    .and_then(|item| item.vendor.as_deref())
+                    .unwrap_or(device.vendor.as_str());
+                let model = snapshot
+                    .and_then(|item| item.model.as_deref())
+                    .unwrap_or(device.model.as_str());
+                let media_type = snapshot
+                    .map(|item| item.kind.as_str().to_owned())
+                    .unwrap_or_else(|| {
+                        if device.name.starts_with("mmcblk") {
+                            "SD card".into()
+                        } else {
+                            "Removable flash media".into()
+                        }
+                    });
+                let transport = snapshot
+                    .and_then(|item| item.transport.as_deref())
+                    .unwrap_or(device.transport.as_str());
+                let capacity = snapshot
+                    .and_then(|item| item.capacity_bytes)
+                    .unwrap_or(device.capacity);
+                let sector = snapshot
+                    .and_then(|item| item.logical_sector_size_bytes)
+                    .map(|size| format!("{size} bytes"))
+                    .unwrap_or_else(|| "Unknown".into());
+                let mounts = match snapshot.map(|item| &item.mount_state) {
+                    Some(raven_flash_core::MountState::Unmounted) => "Not mounted".to_owned(),
+                    Some(raven_flash_core::MountState::Mounted { points }) => points.join(", "),
+                    Some(raven_flash_core::MountState::Unknown) => "Unknown".to_owned(),
+                    None if device.mounted.is_empty() => "Not mounted".to_owned(),
+                    None => device.mounted.join(", "),
                 };
-                let mounts = if device.mounted.is_empty() {
-                    "Not mounted".to_owned()
-                } else {
-                    device.mounted.join(", ")
-                };
-                vec![
+                let mut lines = vec![
                     "Hardware".into(),
-                    format!("Manufacturer       {}", device.vendor),
-                    format!("Model              {}", device.model),
+                    format!("Manufacturer       {}", vendor),
+                    format!("Model              {}", model),
                     format!("Media              {media_type}"),
-                    format!("Connection         {}", device.transport),
-                    format!("Serial             {}", device.serial),
-                    format!(
-                        "Capacity           {} · {} bytes",
-                        raven_image::human_bytes(device.capacity),
-                        device.capacity
-                    ),
-                    "Sector size        512 bytes".into(),
-                    format!("Mount              {mounts}"),
-                    String::new(),
-                    "Existing installation".into(),
-                    "Operating system   Unknown (read-only preview not requested)".into(),
-                    "Architecture       Unknown".into(),
-                    "Partition table    Unknown".into(),
-                    format!("Partitions         {}", device.partitions.len()),
-                ]
+                    format!("Connection         {transport}"),
+                ];
+                if let Some(reader) = snapshot.and_then(|item| item.reader.as_ref()) {
+                    let label = format!(
+                        "{} {}",
+                        reader.manufacturer.as_deref().unwrap_or("Unknown"),
+                        reader.model.as_deref().unwrap_or("")
+                    );
+                    lines.push(format!("Reader             {}", label.trim()));
+                    if let Some(usb) = &reader.usb_identifier {
+                        lines.push(format!("USB identifier     {usb}"));
+                    }
+                    if let Some(serial) = &reader.serial {
+                        lines.push(format!("Reader serial      {serial}"));
+                    }
+                    if let Some(slots) = reader.slot_count {
+                        lines.push(format!("Reader slots       {slots}"));
+                    }
+                }
+                let serial = snapshot
+                    .and_then(|item| item.identity.serial.as_deref())
+                    .unwrap_or(device.serial.as_str());
+                lines.push(format!("Serial             {serial}"));
+                if let Some(cid) = snapshot.and_then(|item| item.identity.cid.as_deref()) {
+                    lines.push(format!("CID                {cid}"));
+                }
+                let disk_seq = snapshot
+                    .and_then(|item| item.identity.disk_sequence)
+                    .unwrap_or(device.disk_seq);
+                lines.push(format!("Disk sequence      {disk_seq}"));
+                lines.push(format!(
+                    "Capacity           {} · {} · {} bytes",
+                    decimal_bytes(capacity),
+                    raven_image::human_bytes(capacity),
+                    capacity
+                ));
+                lines.push(format!("Sector size        {sector}"));
+                lines.push(format!("Mount              {mounts}"));
+                if let Some(read_only) = snapshot.and_then(|item| item.read_only) {
+                    lines.push(format!(
+                        "Write protection   {}",
+                        if read_only { "read-only" } else { "writable" }
+                    ));
+                }
+                lines.push(String::new());
+                lines.push("Existing installation".into());
+                let installation = snapshot.map(|item| &item.installation);
+                let install = |value: Option<&str>| value.unwrap_or("Unknown").to_owned();
+                lines.push(format!(
+                    "Operating system   {}",
+                    install(installation.and_then(|item| item.operating_system.as_deref()))
+                ));
+                if let Some(version) = installation.and_then(|item| item.version.as_deref()) {
+                    lines.push(format!("OS version         {version}"));
+                }
+                lines.push(format!(
+                    "Architecture       {}",
+                    install(installation.and_then(|item| item.architecture.as_deref()))
+                ));
+                lines.push(format!(
+                    "Platform           {}",
+                    install(installation.and_then(|item| item.platform.as_deref()))
+                ));
+                lines.push(format!(
+                    "Partition table    {}",
+                    snapshot
+                        .and_then(|item| item.partition_table.as_deref())
+                        .unwrap_or("Unknown")
+                ));
+                let partitions = snapshot
+                    .map(|item| item.partitions.clone())
+                    .unwrap_or_default();
+                if partitions.is_empty() {
+                    lines.push(format!("Partitions         {}", device.partitions.len()));
+                } else {
+                    lines.push(format!("Partitions         {}", partitions.len()));
+                    for partition in &partitions {
+                        let filesystem = partition.filesystem.as_deref().unwrap_or("Unknown");
+                        let label = partition
+                            .label
+                            .as_deref()
+                            .map(|label| format!(" · label {label}"))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "  {} · {} · {}{} · {} bytes",
+                            partition.device_path,
+                            filesystem,
+                            raven_image::human_bytes(partition.size_bytes),
+                            label,
+                            partition.size_bytes
+                        ));
+                    }
+                }
+                lines
             }
             MediaTab::Partitions => {
-                if device.partitions.is_empty() {
+                let snapshot_parts = snapshot.map(|item| item.partitions.as_slice());
+                if let Some(partitions) = snapshot_parts {
+                    if partitions.is_empty() {
+                        vec![
+                            format!("Destination        {}", device.path),
+                            "No partition details available for this snapshot.".into(),
+                        ]
+                    } else {
+                        let mut lines = vec![
+                            "Partition geometry".into(),
+                            format!("Destination        {}", device.path),
+                            String::new(),
+                        ];
+                        for partition in partitions {
+                            let signature = partition.filesystem.as_deref().unwrap_or("Unknown");
+                            let mount = match &partition.mount_state {
+                                raven_flash_core::MountState::Unmounted => "unmounted",
+                                raven_flash_core::MountState::Mounted { .. } => "mounted",
+                                raven_flash_core::MountState::Unknown => "mount unknown",
+                            };
+                            lines.push(format!(
+                                "{}  start LBA {}  sectors {}  signature {}  size {} bytes  {}  {}",
+                                partition.device_path,
+                                partition.start_lba,
+                                partition.sector_count,
+                                signature,
+                                partition.size_bytes,
+                                partition
+                                    .label
+                                    .as_deref()
+                                    .map(|label| format!("label {label}"))
+                                    .unwrap_or_else(|| "no label".into()),
+                                mount
+                            ));
+                        }
+                        lines
+                    }
+                } else if device.partitions.is_empty() {
                     vec![
                         format!("Destination        {}", device.path),
                         "No partition details available for this snapshot.".into(),
@@ -2596,12 +2975,115 @@ impl App {
                     lines
                 }
             }
-            MediaTab::Files => vec![
-                format!("Destination        {}", device.path),
-                "Filesystem contents are read-only and loaded only on explicit navigation.".into(),
-                "No automatic mount, write or authorization was performed.".into(),
-                "Unsupported or unavailable filesystems show geometry only.".into(),
-            ],
+            MediaTab::Files => match &self.media_detail {
+                None => vec![
+                    format!("Destination        {}", device.path),
+                    "Requesting bounded read-only filesystem preview...".into(),
+                    "No automatic mount or write is performed.".into(),
+                ],
+                Some(Err(error)) => {
+                    let mut lines = vec![
+                        format!("Destination        {}", device.path),
+                        format!("Preview unavailable: {error}"),
+                        "No mount, write or repeated authorization was attempted.".into(),
+                    ];
+                    if self.media_files_preview_path.is_some() {
+                        lines.push("Backspace returns to the file listing.".into());
+                    }
+                    lines
+                }
+                Some(Ok(MediaDetailResponse::Files(listing))) => {
+                    let partitions = self.media_inspector_partitions();
+                    let position = partitions
+                        .iter()
+                        .position(|index| *index == listing.partition_index)
+                        .map(|index| index + 1)
+                        .unwrap_or(1);
+                    let mut lines = vec![
+                        format!("Destination        {}", device.path),
+                        format!(
+                            "Partition          {} of {}",
+                            listing.partition_index,
+                            partitions.len().max(position)
+                        ),
+                        format!("Path               {}", listing.path),
+                        format!("Filesystem         {}", listing.filesystem),
+                        "Entries".into(),
+                    ];
+                    if listing.entries.is_empty() {
+                        lines.push("Directory is empty.".into());
+                    }
+                    for (index, entry) in listing.entries.iter().enumerate() {
+                        let kind = match entry.kind {
+                            raven_flash_core::EntryKind::File => "file",
+                            raven_flash_core::EntryKind::Directory => "dir",
+                            raven_flash_core::EntryKind::Symlink => "link",
+                            raven_flash_core::EntryKind::Other => "other",
+                            raven_flash_core::EntryKind::Unknown => "unknown",
+                        };
+                        let marker = if index == self.media_files_selected {
+                            "> "
+                        } else {
+                            "  "
+                        };
+                        let mut line = format!("{marker}{kind:<5} {}", entry.name);
+                        if let Some(size) = entry.size_bytes {
+                            line.push_str(&format!(" · {} bytes", size));
+                        }
+                        if let Some(mode) = entry.mode {
+                            line.push_str(&format!(" · {:04o}", mode));
+                        }
+                        if let Some(link) = &entry.link_target {
+                            line.push_str(&format!(" -> {link}"));
+                        }
+                        lines.push(line);
+                    }
+                    if listing.truncated {
+                        lines.push("Listing truncated to the configured bound.".into());
+                    }
+                    lines.push(String::new());
+                    lines.push("Enter open   Backspace parent   [ ] partition   Esc close".into());
+                    lines
+                }
+                Some(Ok(MediaDetailResponse::File(preview))) => {
+                    let mut lines = vec![
+                        format!("File               {}", preview.path),
+                        format!("Filesystem         {}", preview.filesystem),
+                        format!(
+                            "Size               {} bytes",
+                            preview.size_bytes.unwrap_or(0)
+                        ),
+                    ];
+                    if preview.text.is_empty() {
+                        lines.push("(empty file)".into());
+                    } else {
+                        lines.extend(
+                            preview
+                                .text
+                                .lines()
+                                .map(|line| raven_flash_core::sanitize_display(line, 512)),
+                        );
+                    }
+                    if preview.truncated {
+                        lines.push("Preview truncated to the configured byte bound.".into());
+                    }
+                    lines.push("Backspace returns to the file listing.".into());
+                    lines
+                }
+                Some(Ok(MediaDetailResponse::Unsupported(unsupported))) => vec![
+                    format!("Path               {}", unsupported.path),
+                    format!(
+                        "Partition          {} · {} bytes",
+                        unsupported.partition.device_path, unsupported.partition.size_bytes
+                    ),
+                    format!("Preview            {}", unsupported.explanation),
+                ],
+                Some(Ok(MediaDetailResponse::Overview(_)))
+                | Some(Ok(MediaDetailResponse::Partitions(_))) => vec![
+                    format!("Destination        {}", device.path),
+                    "Select Files again to request the bounded read-only listing.".into(),
+                ],
+            },
         }
     }
 
@@ -2786,36 +3268,190 @@ impl App {
             Some(Modal::MediaInfo {
                 mut tab,
                 mut scroll,
-            }) => match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i') => {}
-                KeyCode::Left | KeyCode::BackTab => {
-                    tab = tab.previous();
-                    scroll = 0;
-                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+            }) => {
+                let listing = match &self.media_detail {
+                    Some(Ok(MediaDetailResponse::Files(listing))) => Some(listing.clone()),
+                    _ => None,
+                };
+                if tab == MediaTab::Files {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') => {
+                            self.close_media_inspector();
+                        }
+                        KeyCode::Enter => {
+                            if let Some(listing) = listing {
+                                if let Some(entry) =
+                                    listing.entries.get(self.media_files_selected).cloned()
+                                {
+                                    let child_path = if listing.path == "/" {
+                                        format!("/{}", entry.name)
+                                    } else {
+                                        format!("{}/{}", listing.path, entry.name)
+                                    };
+                                    match entry.kind {
+                                        raven_flash_core::EntryKind::Directory => {
+                                            self.media_files_path = child_path;
+                                            self.media_files_selected = 0;
+                                            self.request_media_files_preview();
+                                        }
+                                        raven_flash_core::EntryKind::File
+                                        | raven_flash_core::EntryKind::Symlink => {
+                                            self.media_files_preview_path =
+                                                Some(child_path.clone());
+                                            self.queue_media_detail(
+                                                MediaDetailRequest::PreviewFile {
+                                                    partition_index: listing.partition_index,
+                                                    path: child_path,
+                                                    max_bytes: None,
+                                                },
+                                            );
+                                        }
+                                        _ => {
+                                            self.notice = Some(
+                                                "Only regular files and directories can be previewed."
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    scroll = 0;
+                                    self.modal = Some(Modal::MediaInfo { tab, scroll });
+                                } else {
+                                    self.close_media_inspector();
+                                }
+                            } else {
+                                self.close_media_inspector();
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if self.media_files_preview_path.take().is_some() {
+                                self.request_media_files_preview();
+                                scroll = 0;
+                            } else if self.media_files_path != "/" {
+                                let parent = self
+                                    .media_files_path
+                                    .rsplit_once('/')
+                                    .map(|(parent, _)| {
+                                        if parent.is_empty() {
+                                            "/".into()
+                                        } else {
+                                            parent.into()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "/".into());
+                                self.media_files_path = parent;
+                                self.media_files_selected = 0;
+                                self.request_media_files_preview();
+                                scroll = 0;
+                            }
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Char('[') | KeyCode::Char(']') => {
+                            let partitions = self.media_inspector_partitions();
+                            if partitions.len() > 1 {
+                                let position = partitions
+                                    .iter()
+                                    .position(|index| *index == self.media_files_partition)
+                                    .unwrap_or(0);
+                                let next = if key.code == KeyCode::Char(']') {
+                                    (position + 1) % partitions.len()
+                                } else {
+                                    (position + partitions.len() - 1) % partitions.len()
+                                };
+                                self.media_files_partition = partitions[next];
+                                self.media_files_path = "/".into();
+                                self.media_files_selected = 0;
+                                self.request_media_files_preview();
+                                scroll = 0;
+                            }
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Left | KeyCode::BackTab => {
+                            tab = tab.previous();
+                            scroll = 0;
+                            self.invalidate_media_detail();
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Right | KeyCode::Tab => {
+                            tab = tab.next();
+                            scroll = 0;
+                            self.invalidate_media_detail();
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if listing.is_some() {
+                                self.media_files_selected =
+                                    self.media_files_selected.saturating_sub(1);
+                                scroll = self.media_files_selected.saturating_sub(2);
+                            } else {
+                                scroll = scroll.saturating_sub(1);
+                            }
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if let Some(listing) = &listing {
+                                let last = listing.entries.len().saturating_sub(1);
+                                self.media_files_selected =
+                                    (self.media_files_selected + 1).min(last);
+                                scroll = self.media_files_selected.saturating_sub(2);
+                            } else {
+                                scroll = scroll.saturating_add(1).min(64);
+                            }
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::PageUp => {
+                            scroll = scroll.saturating_sub(10);
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::PageDown => {
+                            scroll = scroll.saturating_add(10).min(64);
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        _ => self.modal = Some(Modal::MediaInfo { tab, scroll }),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i') => {
+                            self.close_media_inspector();
+                        }
+                        KeyCode::Left | KeyCode::BackTab => {
+                            tab = tab.previous();
+                            scroll = 0;
+                            self.invalidate_media_detail();
+                            if tab == MediaTab::Files {
+                                self.request_media_files_preview();
+                            }
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Right | KeyCode::Tab => {
+                            tab = tab.next();
+                            scroll = 0;
+                            self.invalidate_media_detail();
+                            if tab == MediaTab::Files {
+                                self.media_files_selected = 0;
+                                self.request_media_files_preview();
+                            }
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            scroll = scroll.saturating_sub(1);
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            scroll = scroll.saturating_add(1).min(64);
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::PageUp => {
+                            scroll = scroll.saturating_sub(10);
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        KeyCode::PageDown => {
+                            scroll = scroll.saturating_add(10).min(64);
+                            self.modal = Some(Modal::MediaInfo { tab, scroll });
+                        }
+                        _ => self.modal = Some(Modal::MediaInfo { tab, scroll }),
+                    }
                 }
-                KeyCode::Right | KeyCode::Tab => {
-                    tab = tab.next();
-                    scroll = 0;
-                    self.modal = Some(Modal::MediaInfo { tab, scroll });
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    scroll = scroll.saturating_sub(1);
-                    self.modal = Some(Modal::MediaInfo { tab, scroll });
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1).min(64);
-                    self.modal = Some(Modal::MediaInfo { tab, scroll });
-                }
-                KeyCode::PageUp => {
-                    scroll = scroll.saturating_sub(10);
-                    self.modal = Some(Modal::MediaInfo { tab, scroll });
-                }
-                KeyCode::PageDown => {
-                    scroll = scroll.saturating_add(10).min(64);
-                    self.modal = Some(Modal::MediaInfo { tab, scroll });
-                }
-                _ => self.modal = Some(Modal::MediaInfo { tab, scroll }),
-            },
+            }
             Some(Modal::Filesystem {
                 mut selected,
                 mut scroll,
@@ -2943,50 +3579,6 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::ChangeInspect { path, scroll }),
             },
-            Some(Modal::ConfirmDevice {
-                device,
-                mut input,
-                error,
-            }) => match key.code {
-                KeyCode::Esc => {
-                    self.pending_flash_intent = None;
-                    self.notice = Some("Cancelled; nothing was written.".into());
-                }
-                KeyCode::Enter => {
-                    self.modal = Some(Modal::ConfirmDevice {
-                        device,
-                        input,
-                        error: None,
-                    });
-                    self.confirm_device();
-                }
-                KeyCode::Backspace => {
-                    input.pop();
-                    self.modal = Some(Modal::ConfirmDevice {
-                        device,
-                        input,
-                        error: None,
-                    });
-                }
-                KeyCode::Char(ch)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    input.push(ch);
-                    self.modal = Some(Modal::ConfirmDevice {
-                        device,
-                        input,
-                        error: None,
-                    });
-                }
-                _ => {
-                    self.modal = Some(Modal::ConfirmDevice {
-                        device,
-                        input,
-                        error,
-                    });
-                }
-            },
             Some(Modal::Result {
                 success,
                 title,
@@ -3034,10 +3626,7 @@ impl App {
             KeyCode::Char('f') if self.tab == Tab::Customise => self.open_filesystem(),
             KeyCode::Char('i') => {
                 if self.tab == Tab::Flash && self.focus() == ControlId::DeviceList {
-                    self.modal = Some(Modal::MediaInfo {
-                        tab: MediaTab::Overview,
-                        scroll: 0,
-                    });
+                    self.open_media_inspector();
                 } else {
                     self.modal = Some(Modal::ImageInfo { scroll: 0 });
                 }
@@ -3496,6 +4085,23 @@ fn refresh_browser_entries(browser: &mut Browser, history: &History) {
     browser.selected = browser
         .selected
         .min(browser.entries.len().saturating_sub(1));
+}
+
+fn decimal_bytes(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if value < 1000.0 {
+            break;
+        }
+        value /= 1000.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {unit}")
+    }
 }
 
 #[cfg(test)]

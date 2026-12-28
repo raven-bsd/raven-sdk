@@ -5,7 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::Path;
 
 use ufs_core::{BlockIo, IoError};
@@ -39,16 +39,24 @@ impl FileSlice {
         let metadata = file
             .metadata()
             .map_err(|error| format!("stat {}: {error}", path.display()))?;
-        if !metadata.is_file() {
+        let block_device = !writable && metadata.file_type().is_block_device();
+        if !metadata.is_file() && !block_device {
             return Err(format!("expected a regular image: {}", path.display()));
         }
-        let len = metadata.len();
         let end = offset
             .checked_add(size)
             .ok_or_else(|| "UFS slice overflows".to_string())?;
-        if size == 0 || end > len {
+        if metadata.is_file() {
+            let len = metadata.len();
+            if size == 0 || end > len {
+                return Err(format!(
+                    "UFS slice {offset}+{size} exceeds {} ({len} bytes)",
+                    path.display()
+                ));
+            }
+        } else if size == 0 || !offset.is_multiple_of(512) || !size.is_multiple_of(512) {
             return Err(format!(
-                "UFS slice {offset}+{size} exceeds {} ({len} bytes)",
+                "invalid read-only block slice {offset}+{size} on {}",
                 path.display()
             ));
         }

@@ -7,17 +7,27 @@
 //! calling Linux discovery directly. Tests can substitute a deterministic
 //! backend that never touches /sys, /proc, /dev or spawns processes.
 
-use crate::device_session::Session;
+use crate::device_session::ArmedSession;
 use crate::tui::probe_token;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use raven_flash_core::{
-    Device, LinuxBlockSource, MediaWatcher, SystemClock, WatcherConfig, WatcherUpdate,
+    CancelToken, Device, LinuxBlockSource, MediaDetailRequest, MediaDetailResponse, MediaError,
+    MediaSnapshot, MediaWatcher, SystemClock, WatcherConfig, WatcherUpdate,
     authorize_selected_card, device_inventory_with, passive_media_inventory, prepare_refresh,
+    preview_media_snapshot,
 };
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 
-type SessionHandoff<'a> = &'a mut dyn FnMut(&str) -> Result<Option<(Session, String)>>;
+/// Handoff closure that starts one privileged session for an identity.
+pub(crate) type SessionHandoff<'a> =
+    &'a mut dyn FnMut(&str, &str) -> Result<Option<Box<dyn ArmedSession>>>;
+
+/// Authorized device snapshot paired with its single-use interactive session.
+pub(crate) struct ArmedActivation {
+    pub(crate) device: Device,
+    pub(crate) session: Box<dyn ArmedSession>,
+}
 
 /// Frontend-facing device backend.
 pub(crate) trait FrontendBackend {
@@ -29,18 +39,22 @@ pub(crate) trait FrontendBackend {
         authorize: &mut dyn FnMut(&str, &str, bool) -> Result<String>,
     ) -> Result<(Vec<Device>, Option<String>)>;
 
-    fn start_session(
-        &mut self,
-        identity: &str,
-        handoff: SessionHandoff<'_>,
-    ) -> Result<Option<(Session, String)>>;
-
-    fn authorize_device(
+    /// Atomically authorize the selected snapshot and start the trusted
+    /// interactive helper that independently observes the Flash activation.
+    fn arm_activation(
         &mut self,
         device: &Device,
         minimum: u64,
         authorize: &mut dyn FnMut(&str, &str, bool) -> Result<String>,
-    ) -> Result<Device>;
+        handoff: SessionHandoff<'_>,
+    ) -> Result<Option<ArmedActivation>>;
+
+    fn media_details(
+        &mut self,
+        snapshot: &MediaSnapshot,
+        request: MediaDetailRequest,
+        cancel: &CancelToken,
+    ) -> Result<MediaDetailResponse, MediaError>;
 
     fn start_watcher(&mut self) -> Option<Receiver<WatcherUpdate>> {
         None
@@ -70,6 +84,24 @@ pub(crate) fn run_authorize_command(path: &str, key: &str, probe: bool) -> Resul
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn current_media_snapshot(snapshot: &MediaSnapshot) -> Result<MediaSnapshot, MediaError> {
+    let (mut media, _, _) = passive_media_inventory(0)
+        .map_err(|error| MediaError::Backend(format!("media inventory failed: {error:#}")))?;
+    let current = media
+        .iter()
+        .position(|item| item.path == snapshot.path)
+        .map(|position| media.remove(position))
+        .ok_or_else(|| {
+            MediaError::StaleSnapshot("media removed before read-only preview".into())
+        })?;
+    if current.backend != snapshot.backend || !current.same_snapshot(snapshot) {
+        return Err(MediaError::StaleSnapshot(
+            "media snapshot changed before read-only preview".into(),
+        ));
+    }
+    Ok(current)
 }
 
 /// Production Linux backend.
@@ -144,33 +176,51 @@ impl FrontendBackend for LinuxBackend {
         }
     }
 
-    fn start_session(
-        &mut self,
-        identity: &str,
-        handoff: SessionHandoff<'_>,
-    ) -> Result<Option<(Session, String)>> {
-        handoff(identity)
-    }
-
-    fn authorize_device(
+    fn arm_activation(
         &mut self,
         device: &Device,
         minimum: u64,
         authorize: &mut dyn FnMut(&str, &str, bool) -> Result<String>,
-    ) -> Result<Device> {
-        let mut failed = false;
-        let selected = (device.name.as_str(), device.disk_seq);
-        prepare_refresh(minimum, Some(selected), |path, key| {
-            authorize(path, key, false)
-                .map(|_| ())
-                .inspect_err(|_| failed = true)
-        })?;
-        if failed {
-            anyhow::bail!("authorization cancelled or failed");
+        handoff: SessionHandoff<'_>,
+    ) -> Result<Option<ArmedActivation>> {
+        // Arming performs only a read-only identity probe. Mounts are detached
+        // inside the scoped helper only after it independently observes the
+        // displayed Flash activation.
+        let authorized =
+            authorize_selected_card(&device.name, device.disk_seq, minimum, |path, key| {
+                authorize(path, key, true)
+            })?;
+        let identity = authorized
+            .authorized_identity()
+            .context("authorized card identity missing")?
+            .to_owned();
+        let Some(session) = handoff("--card-activate", &identity)? else {
+            return Ok(None);
+        };
+        Ok(Some(ArmedActivation {
+            device: authorized,
+            session,
+        }))
+    }
+
+    fn media_details(
+        &mut self,
+        snapshot: &MediaSnapshot,
+        request: MediaDetailRequest,
+        cancel: &CancelToken,
+    ) -> Result<MediaDetailResponse, MediaError> {
+        // Explicit read-only preview bound to the current identity. Raw block
+        // reads are attempted directly; permission denial is reported once
+        // without mounting or elevating.
+        let before = current_media_snapshot(snapshot)?;
+        let response = preview_media_snapshot(&before, &request, cancel)?;
+        let after = current_media_snapshot(snapshot)?;
+        if after.backend != before.backend || !after.same_snapshot(&before) {
+            return Err(MediaError::StaleSnapshot(
+                "media changed during read-only preview".into(),
+            ));
         }
-        authorize_selected_card(&device.name, device.disk_seq, minimum, |path, key| {
-            authorize(path, key, true)
-        })
+        Ok(response)
     }
 
     fn start_watcher(&mut self) -> Option<Receiver<WatcherUpdate>> {
@@ -206,6 +256,7 @@ pub(crate) struct SimulatedFrontendBackend {
     pub(crate) note: Option<String>,
     pub(crate) reconcile_calls: usize,
     pub(crate) session_calls: usize,
+    pub(crate) detail_response: Option<MediaDetailResponse>,
 }
 
 #[cfg(test)]
@@ -221,26 +272,46 @@ impl FrontendBackend for SimulatedFrontendBackend {
         Ok((self.devices.clone(), self.note.clone()))
     }
 
-    fn start_session(
-        &mut self,
-        _identity: &str,
-        _handoff: SessionHandoff<'_>,
-    ) -> Result<Option<(Session, String)>> {
-        self.session_calls += 1;
-        Err(anyhow::anyhow!(
-            "simulated session must never authorize a real device"
-        ))
-    }
-
-    fn authorize_device(
+    fn arm_activation(
         &mut self,
         _device: &Device,
         _minimum: u64,
         _authorize: &mut dyn FnMut(&str, &str, bool) -> Result<String>,
-    ) -> Result<Device> {
+        _handoff: SessionHandoff<'_>,
+    ) -> Result<Option<ArmedActivation>> {
+        self.session_calls += 1;
         Err(anyhow::anyhow!(
             "simulated backend never invokes host authorization"
         ))
+    }
+
+    fn media_details(
+        &mut self,
+        snapshot: &MediaSnapshot,
+        request: MediaDetailRequest,
+        _cancel: &CancelToken,
+    ) -> Result<MediaDetailResponse, MediaError> {
+        Ok(self.detail_response.clone().unwrap_or_else(|| {
+            let path = match &request {
+                MediaDetailRequest::ListFiles { path, .. }
+                | MediaDetailRequest::PreviewFile { path, .. } => path.clone(),
+                _ => "/".into(),
+            };
+            MediaDetailResponse::Unsupported(raven_flash_core::UnsupportedPreview {
+                partition: snapshot.partitions.first().cloned().unwrap_or_else(|| {
+                    raven_flash_core::PartitionSnapshot::new(
+                        snapshot.path.clone(),
+                        Some(1),
+                        0,
+                        1,
+                        512,
+                    )
+                    .expect("valid synthetic partition")
+                }),
+                path,
+                explanation: "simulated preview fixture not attached".into(),
+            })
+        }))
     }
 }
 

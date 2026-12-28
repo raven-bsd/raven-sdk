@@ -435,3 +435,74 @@ fn unknown_overview_metadata_stays_unknown() {
     assert_eq!(overview.media_identity, snapshot.identity);
     assert_eq!(overview.reader, snapshot.reader);
 }
+
+#[test]
+fn preview_media_snapshot_checks_eligibility_cancel_and_fixture_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fat.img");
+    let image = fat16_fixture();
+    fs::write(&path, &image).unwrap();
+    let mut snapshot = snapshot_for(Some("vfat"), image.len() as u64);
+    snapshot.path = path.to_string_lossy().into_owned();
+    snapshot.eligibility = Eligibility::Provisional {
+        missing: vec!["raw access denied".into()],
+    };
+    let cancel = CancelToken::new();
+    let response = preview_media_snapshot(
+        &snapshot,
+        &MediaDetailRequest::ListFiles {
+            partition_index: 1,
+            path: "/".into(),
+            max_entries: Some(8),
+        },
+        &cancel,
+    )
+    .unwrap();
+    let MediaDetailResponse::Files(listing) = response else {
+        panic!("expected directory listing");
+    };
+    assert_eq!(listing.entries[0].name, "HELLO.TXT");
+    assert_eq!(listing.filesystem, "vfat");
+
+    let preview = preview_media_snapshot(
+        &snapshot,
+        &MediaDetailRequest::PreviewFile {
+            partition_index: 1,
+            path: "/HELLO.TXT".into(),
+            max_bytes: Some(5),
+        },
+        &cancel,
+    )
+    .unwrap();
+    let MediaDetailResponse::File(preview) = preview else {
+        panic!("expected file preview");
+    };
+    assert_eq!(preview.bytes, b"Hello");
+    assert!(preview.truncated);
+
+    let overview =
+        preview_media_snapshot(&snapshot, &MediaDetailRequest::Overview, &cancel).unwrap();
+    assert!(matches!(overview, MediaDetailResponse::Overview(_)));
+
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        preview_media_snapshot(&snapshot, &MediaDetailRequest::Overview, &cancelled),
+        Err(MediaError::Cancelled)
+    );
+
+    let mut excluded = snapshot.clone();
+    excluded.eligibility = Eligibility::Excluded {
+        reasons: vec!["internal disk".into()],
+    };
+    assert!(matches!(
+        preview_media_snapshot(&excluded, &MediaDetailRequest::Overview, &cancel),
+        Err(MediaError::NotEligible(_))
+    ));
+
+    snapshot.path = "relative.img".into();
+    assert!(matches!(
+        preview_media_snapshot(&snapshot, &MediaDetailRequest::Overview, &cancel),
+        Err(MediaError::InvalidPath(_))
+    ));
+}

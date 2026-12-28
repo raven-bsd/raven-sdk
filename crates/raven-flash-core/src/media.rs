@@ -12,7 +12,7 @@ use raven_image::{BaseEntry, BaseFs, parse_boot_sector};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -979,19 +979,25 @@ impl BoundedReader {
         let metadata = file
             .metadata()
             .map_err(|error| MediaError::Io(format!("stat preview fixture: {error}")))?;
-        if !metadata.is_file() {
+        let block_device = metadata.file_type().is_block_device();
+        if !metadata.is_file() && !block_device {
             return Err(MediaError::InvalidData(
-                "preview source is not a regular fixture file".into(),
+                "preview source is not a regular fixture or block device".into(),
             ));
         }
         let end = offset
             .checked_add(size)
             .ok_or_else(|| MediaError::InvalidData("preview slice overflows".into()))?;
-        if end > metadata.len() {
+        if metadata.is_file() && end > metadata.len() {
             return Err(MediaError::InvalidData(format!(
                 "preview slice {offset}+{size} exceeds {} bytes",
                 metadata.len()
             )));
+        }
+        if block_device && (!offset.is_multiple_of(512) || !size.is_multiple_of(512)) {
+            return Err(MediaError::InvalidData(
+                "block preview slice is not sector aligned".into(),
+            ));
         }
         Ok(Self {
             file,
@@ -1080,6 +1086,55 @@ pub(crate) fn is_supported_preview_fs(filesystem: Option<&str>) -> bool {
         filesystem.trim().to_ascii_lowercase().as_str(),
         "vfat" | "fat" | "fat12" | "fat16" | "fat32" | "msdos" | "ufs" | "ufs1" | "ufs2"
     )
+}
+
+/// Execute one explicit bounded read-only preview against a media snapshot.
+///
+/// Raw block devices are opened read-only without following symlinks; no host
+/// mount, write or authorization call is performed. The caller must revalidate
+/// the live snapshot identity before and after this operation. An excluded
+/// snapshot is refused; provisional snapshots may attempt a read-only preview
+/// and surface permission denial as a typed error once.
+pub fn preview_media_snapshot(
+    snapshot: &MediaSnapshot,
+    request: &MediaDetailRequest,
+    cancel: &CancelToken,
+) -> Result<MediaDetailResponse, MediaError> {
+    cancel.check()?;
+    if let Eligibility::Excluded { reasons } = &snapshot.eligibility {
+        return Err(MediaError::NotEligible(reasons.join("; ")));
+    }
+    if snapshot.path.is_empty() || !snapshot.path.starts_with('/') {
+        return Err(MediaError::InvalidPath(
+            "media snapshot path is not absolute".into(),
+        ));
+    }
+    match request {
+        MediaDetailRequest::Overview => {
+            return Ok(MediaDetailResponse::Overview(Box::new(
+                MediaOverview::from_snapshot(snapshot),
+            )));
+        }
+        MediaDetailRequest::Partitions => {
+            return Ok(MediaDetailResponse::Partitions(snapshot.partitions.clone()));
+        }
+        MediaDetailRequest::ListFiles { .. } | MediaDetailRequest::PreviewFile { .. } => {}
+    }
+    let response =
+        preview_fixture(Path::new(&snapshot.path), snapshot, request).map_err(map_preview_error)?;
+    cancel.check()?;
+    Ok(response)
+}
+
+fn map_preview_error(error: MediaError) -> MediaError {
+    match error {
+        MediaError::Io(message) | MediaError::InvalidData(message)
+            if message.to_ascii_lowercase().contains("permission denied") =>
+        {
+            MediaError::PermissionDenied(message)
+        }
+        other => other,
+    }
 }
 
 /// Execute a directory or file preview against a read-only regular fixture.

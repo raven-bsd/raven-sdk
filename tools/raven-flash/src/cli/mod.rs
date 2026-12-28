@@ -86,7 +86,7 @@ usage:
   raven-flash preview IMAGE [--overlay DIR ...] [--delete GUEST_PATH ...]
   raven-flash compose IMAGE [--overlay DIR ...] [--delete GUEST_PATH ...] --output OUTPUT
 
-Inspection, preview and composition are non-interactive. Physical flashing is available only through the interactive TUI and always requires typing the exact device path after selecting an eligible card.
+Inspection, preview and composition are non-interactive. Physical flashing is available only through the interactive TUI. Select one eligible card, then press the displayed Flash action once; the privileged helper independently observes that activation on the terminal and no typed device path or second confirmation prompt is used.
 ";
 
 fn take_overlay_value(

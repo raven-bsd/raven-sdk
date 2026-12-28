@@ -152,6 +152,9 @@ fn invalid_invocations_return_usage_exit_code() {
         vec!["--force"],
         vec!["--yes"],
         vec!["--probe-card", "fixture"],
+        vec!["--card-activate", "fixture"],
+        vec!["--card-session", "fixture"],
+        vec!["--destination", "/dev/sdc"],
     ] {
         let error = parse_args(&args(&bad)).unwrap_err();
         assert_eq!(error.code, EXIT_USAGE, "{bad:?}: {}", error.message);
@@ -160,6 +163,7 @@ fn invalid_invocations_return_usage_exit_code() {
     assert!(USAGE.contains("raven-flash preview IMAGE"));
     assert!(USAGE.contains("--delete GUEST_PATH"));
     assert!(USAGE.contains("Physical flashing is available only through the interactive TUI"));
+    assert!(USAGE.contains("no typed device path"));
 }
 
 #[test]

@@ -1370,24 +1370,6 @@ pub fn prepare_refresh(
     Ok(Some(path))
 }
 
-#[allow(dead_code)]
-pub(crate) fn destination<'a>(input: &str, cards: &'a [Card]) -> Result<Option<&'a Card>> {
-    if matches!(input, "" | "\n") {
-        return Ok(None);
-    }
-    let path = input
-        .strip_suffix('\n')
-        .context("incomplete device path; cancelled")?;
-    let mut matches = cards
-        .iter()
-        .filter(|card| path.strip_prefix("/dev/") == Some(card.name.as_str()));
-    let card = matches
-        .next()
-        .context("device path does not match an eligible card; cancelled")?;
-    ensure!(matches.next().is_none(), "ambiguous device path; cancelled");
-    Ok(Some(card))
-}
-
 impl Card {
     /// Eligible card summary used by CLI, TUI and tests.
     pub fn summary(&self) -> String {

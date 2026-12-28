@@ -82,10 +82,10 @@ fn blocked_card_is_visible_but_cannot_be_selected() {
     let mut app = App::new(false, DashboardTheme::default());
     app.set_devices(
         vec![],
-        Some("/dev/sdc: press r to authorize card access".into()),
+        Some("/dev/sdc: card authorization required for explicit device access".into()),
     );
     let text = render_app(&app, 120, 40);
-    assert!(text.contains("/dev/sdc: press r to authorize card access"));
+    assert!(text.contains("/dev/sdc: card authorization required for explicit device access"));
     assert!(!text.contains("No eligible removable SD cards"));
     assert!(
         app.diagnostics_lines()
@@ -267,9 +267,9 @@ fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
     assert!(text.contains("Writing will erase the installation on /dev/sdd."));
     assert!(text.contains("[ Flash to /dev/sdd ]"));
     app.on_key(key(KeyCode::Enter));
-    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.modal.is_none());
+    assert!(app.ready_for_single_action());
     assert!(app.take_worker_request().is_none());
-    app.on_key(key(KeyCode::Esc));
 
     let tiny = Device::synthetic("sde", "Generic", "Reader", 1024, &[]);
     app.set_devices(vec![tiny.clone()], None);
@@ -496,7 +496,7 @@ fn contextual_help_sanitizes_controls_and_bounds_scrolling() {
         app.on_key(key(KeyCode::PageDown));
     }
     let help = render_app(&app, 80, 24);
-    assert!(help.contains("exact displayed device path"));
+    assert!(help.contains("observes the displayed Flash Enter directly"));
     assert!(!help.contains("Actions list"));
     assert!(!help.contains("Refresh and unmount"));
     app.on_key(key(KeyCode::Esc));
@@ -557,7 +557,7 @@ fn media_inspector_tabs_are_read_only_and_restore_focus() {
     assert!(text.contains("signature vfat"));
     app.on_key(key(KeyCode::Right));
     let text = render_app(&app, 120, 40);
-    assert!(text.contains("read-only"));
+    assert!(text.contains("read-only") || text.contains("Requesting bounded read-only"));
     assert!(text.contains("No automatic mount"));
     app.on_key(key(KeyCode::Left));
     app.on_key(key(KeyCode::Esc));
@@ -727,24 +727,21 @@ fn browser_preview_progress_and_modals_render_required_content() {
     assert!(text.contains("Target ELF architecture: aarch64"));
     app.on_key(key(KeyCode::Esc));
 
-    // Device confirmation modal.
+    // Flash activation is armed without a typed-path dialog.
     app.set_focus(ControlId::DeviceList);
     app.on_key(key(KeyCode::Enter));
     app.set_focus(ControlId::Flash);
-    app.on_key(key(KeyCode::Enter));
+    assert!(app.ready_for_single_action());
     let text = render_app(&app, 100, 32);
-    assert!(text.contains("Confirm destination"));
     assert!(text.contains("/dev/sdc"));
-    assert!(text.contains("Writing will erase the selected card."));
-    assert!(text.contains("Type the exact device path, or Enter to cancel:"));
-    assert!(text.contains("Confirm"));
-    assert!(text.contains("Cancel"));
+    assert!(text.contains("Writing will erase the installation on /dev/sdc."));
+    assert!(!text.contains("Type the exact device path"));
+    assert!(app.arm_single_action().is_some());
+    app.mark_flash_armed();
+    assert!(app.activate_armed_flash());
 
     // Progress screen with checklist and meter.
-    for ch in "/dev/sdc".chars() {
-        app.on_key(key(KeyCode::Char(ch)));
-    }
-    app.on_key(key(KeyCode::Enter));
+    let _ = app.take_worker_request();
     app.apply_progress(raven_flash_core::PipelineProgress {
         stage: Stage::Writing,
         done: 512,
@@ -912,4 +909,179 @@ fn error_modal_remains_render_visible_until_dismissed() {
     assert!(text.contains("simulated flash failure"));
     app.on_key(key(KeyCode::Esc));
     assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn media_inspector_files_tab_renders_backend_listing_and_preview() {
+    use raven_flash_core::{
+        CancelToken, MediaBackend, MediaDetailRequest, MediaDetailResponse, MediaKind,
+        MediaSnapshot, PartitionSnapshot, SimulatedBackend,
+    };
+
+    let fixture = build_image(8 * 1024 * 1024, 183, |_| {});
+    let size = fs::metadata(&fixture.image).unwrap().len();
+    let mut snapshot =
+        MediaSnapshot::synthetic("sdc", "Fixture", "Reader", size, MediaKind::UsbCardReader);
+    snapshot.partition_table = Some("GPT".into());
+    snapshot.capacity_bytes = Some(size);
+    let mut boot = PartitionSnapshot::new("/dev/sdc1", Some(1), 2048, 2048, 512).unwrap();
+    boot.filesystem = Some("vfat".into());
+    boot.label = Some("BOOT".into());
+    let root_sectors = fixture.root_bytes / 512;
+    let mut root = PartitionSnapshot::new("/dev/sdc2", Some(2), 4096, root_sectors, 512).unwrap();
+    root.filesystem = Some("ufs".into());
+    root.label = Some("ROOT".into());
+    snapshot.partitions = vec![boot, root];
+
+    let mut backend = SimulatedBackend::new();
+    backend.insert(snapshot).unwrap();
+    backend.attach_fixture("/dev/sdc", &fixture.image).unwrap();
+    let current = backend
+        .inventory()
+        .unwrap()
+        .media
+        .into_iter()
+        .next()
+        .unwrap();
+    let mut app = App::new(false, DashboardTheme::default());
+    app.apply_media_snapshots(vec![current.clone()], None);
+    app.set_focus(ControlId::DeviceList);
+    app.on_key(key(KeyCode::Char('i')));
+    let overview = app
+        .media_info_lines(crate::tui::app::MediaTab::Overview)
+        .join("\n");
+    assert!(overview.contains("Fixture"));
+    assert!(overview.contains("ROOT"));
+    assert!(overview.contains("ufs"));
+    assert!(overview.contains("Sector size        512 bytes"));
+    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::Right));
+    let (generation, target, request) = app.take_media_detail_request().unwrap();
+    assert_eq!(
+        request,
+        MediaDetailRequest::ListFiles {
+            partition_index: 2,
+            path: "/".into(),
+            max_entries: None,
+        }
+    );
+    let response = backend
+        .details(&target, request, &CancelToken::new())
+        .unwrap();
+    app.apply_media_detail(generation, &target.path, Ok(response));
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("Filesystem         ufs"));
+    assert!(text.contains("Path               /"));
+    assert!(text.contains("etc"));
+    assert!(text.contains("usr"));
+    assert!(text.contains("Enter open"));
+    let listing = match app.media_detail.as_ref().unwrap().as_ref().unwrap() {
+        MediaDetailResponse::Files(listing) => listing,
+        _ => panic!("expected directory listing"),
+    };
+    let etc = listing
+        .entries
+        .iter()
+        .position(|entry| entry.name == "etc")
+        .unwrap();
+    for _ in 0..etc {
+        app.on_key(key(KeyCode::Down));
+    }
+    app.on_key(key(KeyCode::Enter));
+    let (generation, target, request) = app.take_media_detail_request().unwrap();
+    assert_eq!(
+        request,
+        MediaDetailRequest::ListFiles {
+            partition_index: 2,
+            path: "/etc".into(),
+            max_entries: None,
+        }
+    );
+    let response = backend
+        .details(&target, request, &CancelToken::new())
+        .unwrap();
+    app.apply_media_detail(generation, &target.path, Ok(response));
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("os-release"));
+    let listing = match app.media_detail.as_ref().unwrap().as_ref().unwrap() {
+        MediaDetailResponse::Files(listing) => listing,
+        _ => panic!("expected /etc listing"),
+    };
+    let os_release = listing
+        .entries
+        .iter()
+        .position(|entry| entry.name == "os-release")
+        .unwrap();
+    for _ in 0..os_release {
+        app.on_key(key(KeyCode::Down));
+    }
+    app.on_key(key(KeyCode::Enter));
+    let (generation, target, request) = app.take_media_detail_request().unwrap();
+    assert_eq!(
+        request,
+        MediaDetailRequest::PreviewFile {
+            partition_index: 2,
+            path: "/etc/os-release".into(),
+            max_bytes: None,
+        }
+    );
+    let response = backend
+        .details(&target, request, &CancelToken::new())
+        .unwrap();
+    app.apply_media_detail(generation, &target.path, Ok(response));
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("File               /etc/os-release"));
+    assert!(text.contains("NAME=\"RavenBSD\""));
+    assert!(text.contains("Backspace returns to the file listing."));
+
+    // Backspace returns explicitly to the current directory listing.
+    app.on_key(key(KeyCode::Backspace));
+    let (generation, target, request) = app.take_media_detail_request().unwrap();
+    assert_eq!(
+        request,
+        MediaDetailRequest::ListFiles {
+            partition_index: 2,
+            path: "/etc".into(),
+            max_entries: None,
+        }
+    );
+    let response = backend
+        .details(&target, request, &CancelToken::new())
+        .unwrap();
+    app.apply_media_detail(generation, &target.path, Ok(response));
+    assert!(render_app(&app, 120, 40).contains("os-release"));
+
+    // Switching partition is explicit and bounded to the snapshot partition list.
+    app.on_key(key(KeyCode::Char('[')));
+    let (generation, target, request) = app.take_media_detail_request().unwrap();
+    assert_eq!(
+        request,
+        MediaDetailRequest::ListFiles {
+            partition_index: 1,
+            path: "/".into(),
+            max_entries: None,
+        }
+    );
+    let response = backend.details(&target, request, &CancelToken::new());
+    app.apply_media_detail(generation, &target.path, response);
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("Preview unavailable:"), "{text}");
+    assert!(text.contains("No mount, write or repeated authorization"));
+
+    // Closing restores focus and preserves the highlighted destination.
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
+    assert_eq!(app.focus(), ControlId::DeviceList);
+    assert_eq!(app.device_highlight, 0);
+    assert!(app.media_detail.is_none());
+    // Only read-only inventory/details calls happened: no mount, prepare, transfer or release.
+    assert!(
+        backend
+            .calls()
+            .iter()
+            .all(|call| call.path() != Some("/dev/sdc")
+                || matches!(call, raven_flash_core::BackendCall::Details { .. })
+                || matches!(call, raven_flash_core::BackendCall::Inventory))
+    );
 }

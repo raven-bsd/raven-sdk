@@ -18,8 +18,8 @@ pub mod render;
 pub mod result;
 pub mod theme;
 
-use crate::device_session::Session;
-use app::{App, ImageRequest, Modal, PlanRequest};
+use crate::device_session::{ActivationOutcome, ArmedSession, Session};
+use app::{App, ImageRequest, PlanRequest};
 use crossterm::{
     event::{self, Event, KeyEventKind},
     terminal::{
@@ -121,7 +121,7 @@ fn finish_plan_worker(mut worker: PlanWorker) {
 fn spawn_worker(
     request: raven_flash_core::DeployRequest,
     cancel: Arc<AtomicBool>,
-    session: Option<Session>,
+    session: Option<Box<dyn ArmedSession>>,
 ) -> Worker {
     let (sender, receiver) = channel();
     let owns_session = session.is_some();
@@ -237,10 +237,9 @@ pub(crate) fn probe_token(
     } else if prepare {
         authorize()
     } else {
-        previous
-            .get(key)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("press r to authorize card access"))
+        previous.get(key).cloned().ok_or_else(|| {
+            anyhow::anyhow!("card authorization required for explicit device access")
+        })
     }
 }
 
@@ -260,6 +259,8 @@ pub(crate) fn run_loop_with_backend(
     backend: &mut dyn crate::linux_backend::FrontendBackend,
 ) -> io::Result<()> {
     let watcher = backend.start_watcher();
+    let mut armed: Option<Box<dyn ArmedSession>> = None;
+    let mut armed_ready = false;
     let mut worker: Option<Worker> = None;
     let mut image_worker: Option<ImageWorker> = None;
     let mut plan_worker: Option<PlanWorker> = None;
@@ -350,6 +351,13 @@ pub(crate) fn run_loop_with_backend(
                 }
                 dirty = true;
             }
+            if let Some((generation, snapshot, request)) = app.take_media_detail_request() {
+                let path = snapshot.path.clone();
+                let cancel = raven_flash_core::CancelToken::new();
+                let outcome = backend.media_details(&snapshot, request, &cancel);
+                app.apply_media_detail(generation, &path, outcome);
+                dirty = true;
+            }
             if let Some((minimum, prepare)) = app.take_discovery_request() {
                 let selected = app
                     .selected_device
@@ -370,69 +378,64 @@ pub(crate) fn run_loop_with_backend(
                 }
                 dirty = true;
             }
-            let mut session = None;
-            if let Some(Modal::ConfirmDevice { device, .. }) = &app.modal {
+            if armed.is_none()
+                && worker.is_none()
+                && plan_worker.is_none()
+                && image_worker.is_none()
+                && app.ready_for_single_action()
+                && let Some(device) = app.arm_single_action()
+            {
                 let current = app
                     .devices
                     .iter()
-                    .find(|current| current.path == device.path && device.same_snapshot(current))
+                    .find(|current| {
+                        current.path == device.path
+                            && current.disk_seq == device.disk_seq
+                            && current.capacity == device.capacity
+                    })
                     .cloned();
-                if let Some(current) = current
-                    && current.authorized_identity().is_none()
-                {
+                if let Some(current) = current {
                     let minimum = app.image_info().map_or(0, |info| info.size);
+                    let terminal_cell = std::cell::RefCell::new(&mut *terminal);
                     let mut authorize =
                         |path: &str, key: &str, probe: bool| -> anyhow::Result<String> {
-                            modes.handoff(terminal, || {
+                            let mut terminal = terminal_cell.borrow_mut();
+                            modes.handoff(&mut terminal, || {
                                 crate::linux_backend::run_authorize_command(path, key, probe)
                             })?
                         };
-                    match backend.authorize_device(&current, minimum, &mut authorize) {
-                        Ok(authorized) => app.apply_authorized_device(authorized),
-                        Err(error) => {
-                            app.card_session_failed(format!("{error:#}"));
+                    let mut handoff =
+                        |flag: &str,
+                         identity: &str|
+                         -> anyhow::Result<Option<Box<dyn ArmedSession>>> {
+                            anyhow::ensure!(
+                                flag == "--card-activate",
+                                "unexpected helper operation"
+                            );
+                            let mut terminal = terminal_cell.borrow_mut();
+                            let started =
+                                modes.handoff(&mut terminal, || Session::start_armed(identity))?;
+                            Ok(started?.map(|session| Box::new(session) as Box<dyn ArmedSession>))
+                        };
+                    match backend.arm_activation(&current, minimum, &mut authorize, &mut handoff) {
+                        Ok(Some(activation)) => {
+                            app.apply_authorized_device(activation.device);
+                            app.mark_flash_armed();
+                            armed = Some(activation.session);
+                            armed_ready = false;
                         }
+                        Ok(None) => app.cancel_armed_flash(),
+                        Err(error) => app.card_session_failed(format!("{error:#}")),
                     }
                     dirty = true;
                 }
-            }
-            if let Some(Modal::ConfirmDevice { device, .. }) = &app.modal
-                && let Some(identity) = app.devices.iter().find_map(|current| {
-                    (current.path == device.path && device.same_snapshot(current))
-                        .then(|| current.authorized_identity().map(str::to_owned))
-                        .flatten()
-                })
-            {
-                let mut handoff = |identity: &str| -> anyhow::Result<Option<(Session, String)>> {
-                    modes.handoff(terminal, || Session::start(identity))?
-                };
-                let result = backend.start_session(&identity, &mut handoff);
-                match result {
-                    Ok(Some((authorized, typed))) => {
-                        app.confirm_authorized(typed);
-                        if app.progress.is_some() {
-                            session = Some(authorized);
-                        } else {
-                            drop(authorized);
-                            modes.reclaim()?;
-                            app.card_session_failed(
-                                "Confirmed destination no longer matches the selection.".into(),
-                            );
-                        }
-                    }
-                    Ok(None) => app.confirm_authorized(String::new()),
-                    Err(error) => {
-                        app.card_session_failed(format!("{error:#}"));
-                    }
-                }
-                dirty = true;
             }
             if let Some(request) = app.take_worker_request() {
                 let cancel = app
                     .cancel_flag
                     .clone()
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                worker = Some(spawn_worker(request, cancel, session));
+                worker = Some(spawn_worker(request, cancel, None));
                 dirty = true;
             }
             if let Some(active) = worker.as_ref() {
@@ -464,7 +467,8 @@ pub(crate) fn run_loop_with_backend(
                     }
                 }
             }
-            backend.set_watcher_claimed(app.progress.is_some() || worker.is_some());
+            backend
+                .set_watcher_claimed(app.progress.is_some() || worker.is_some() || armed.is_some());
             if app.should_quit {
                 return Ok(());
             }
@@ -483,6 +487,57 @@ pub(crate) fn run_loop_with_backend(
                 draw?;
                 flush?;
                 dirty = false;
+            }
+            if let Some(active) = armed.as_mut() {
+                if !armed_ready {
+                    if let Err(error) = active.send_ready() {
+                        armed = None;
+                        app.cancel_armed_flash();
+                        app.notice = Some(format!("Flash activation failed: {error:#}"));
+                        dirty = true;
+                        continue;
+                    }
+                    armed_ready = true;
+                }
+                match active.wait_activation() {
+                    Ok(ActivationOutcome::Activated) => {
+                        let session = armed.take().expect("armed session");
+                        armed_ready = false;
+                        if app.activate_armed_flash() {
+                            let request = app
+                                .take_worker_request()
+                                .expect("activation creates deployment request");
+                            let cancel = app
+                                .cancel_flag
+                                .clone()
+                                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                            worker = Some(spawn_worker(request, cancel, Some(session)));
+                        } else {
+                            drop(session);
+                        }
+                        dirty = true;
+                    }
+                    Ok(ActivationOutcome::Cancelled) => {
+                        armed = None;
+                        armed_ready = false;
+                        app.cancel_armed_flash();
+                        dirty = true;
+                    }
+                    Ok(ActivationOutcome::Key(key)) => {
+                        armed = None;
+                        armed_ready = false;
+                        app.handle_forwarded_key(key);
+                        dirty = true;
+                    }
+                    Err(error) => {
+                        armed = None;
+                        armed_ready = false;
+                        app.cancel_armed_flash();
+                        app.notice = Some(format!("Flash activation failed: {error:#}"));
+                        dirty = true;
+                    }
+                }
+                continue;
             }
             let timeout = if worker.is_some()
                 || image_worker.is_some()
@@ -531,6 +586,7 @@ pub(crate) fn run_loop_with_backend(
             let _ = handle.join();
         }
     }
+    drop(armed.take());
     let _ = image_worker.take();
     let _ = plan_worker.take();
     result

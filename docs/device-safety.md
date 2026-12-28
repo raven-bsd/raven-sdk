@@ -1,11 +1,12 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 # Device safety
 
-`raven-flash` treats physical media conservatively. Inspection, verification,
-preview and composition never open or write a block device. Physical writes are
-available only from the interactive TUI after explicit destination selection
-and confirmation. There is no force flag and no non-interactive physical write
-command.
+`raven-flash` treats physical media conservatively. Image inspection,
+verification and composition never open or write a block device. The media
+inspector opens a selected medium read-only only on explicit navigation to its
+Files tab. Physical writes are available only from the interactive TUI after
+explicit destination selection and one deliberate Flash activation. There is
+no force flag and no non-interactive physical write command.
 
 ## Discovery and eligibility
 
@@ -32,6 +33,14 @@ is selected by default, including when exactly one card is present.
 
 Device inventory is automatic and passive: events and periodic reconciliation update the list without a refresh button. Opening an image, browsing, or passively detecting media never prompts, unmounts or writes. Unprivileged metadata is shown; raw preview access is deferred until explicitly requested. Where Linux denies raw access, OS-managed authorization is requested only for an explicit operation and is bound to the selected media snapshot. Unknown USB flash drives remain excluded because no reviewed positive hardware fixture exists in this repository; internal disks, USB HDD/SSD enclosures, host/swap/RAID/LVM/backing storage, remote and ambiguous media are excluded before raw opens.
 
+The media inspector is bound to the device snapshot captured when it opens and
+discards stale results on removal or replacement. Its Files tab requests bounded
+FAT or UFS directory listings and file previews only on explicit navigation,
+never mounts media, never writes and never prompts for authorization. The Linux
+backend revalidates the full media snapshot before and after each preview
+request; unsupported, malformed or denied previews show safe metadata and one
+typed unavailable state.
+
 ## Write preparation
 
 Before a write, the selected card's identity, capacity, topology, kernel disk
@@ -48,25 +57,54 @@ and verified as an immutable snapshot before any destination write begins.
 
 ## Confirmation and transfer
 
-In the TUI the user explicitly selects a card and chooses the flash action.
-For a normal user, `sudo` starts a single-card session. Its interactive
-terminal prompt requires the exact device path after rechecking the fingerprint.
-The image browser, overlay processing, composition and verification continue
-as the normal user. Only a bounded, SHA-256 checked snapshot crosses the private
-socket. The helper verifies the fingerprint again, then uses the same exclusive
-open, cancellation check, cache flush and full read-back as the direct path.
-The session refuses a missing terminal or socket. Device permissions and group
-membership are unchanged. Empty Enter or Escape cancels;
-a wrong path remains in the dialog with an inline error. The warning states that
-writing erases the selected card.
+In the TUI the user explicitly selects one card and focuses the displayed Flash
+action. The warning and exact device path are rendered together. Arming the
+privileged session performs only a read-only identity probe; no mount is
+detached before activation. The TUI then starts the single-card helper through
+`sudo`, leaves alternate screen during the handoff, reclaims the dashboard and
+renders the warning before signalling `ready` over a private Unix socket.
+
+The trusted helper owns the final activation edge:
+
+1. The helper independently validates its interactive terminal and private TUI
+   socket. Missing terminal input/output or a non-socket standard output is
+   refused; an argv flag, boolean, token, pipe message, `isatty` check alone or
+   auto-filled path cannot activate a write.
+2. The helper revalidates the card fingerprint, sends `armed` and waits for the
+   TUI to confirm that the warning with the destination path is displayed.
+3. While the TUI event loop is blocked, the helper flushes queued terminal
+   input (including held-key repeats and type-ahead), then reads the actual
+   terminal key event itself. A fresh Enter activates; Escape or Ctrl+C cancels;
+   any navigation key is forwarded back to the TUI with zero writes. Repeats
+   queued behind activation are flushed before transfer continues.
+4. On activation the helper accepts exactly one SHA-256 bound, size-bounded
+   image snapshot over the private socket, revalidates the card fingerprint
+   again, and only then lets the privileged write path prepare eligible desktop
+   mounts, validate post-detach changes, acquire exclusive no-follow access and
+   recheck identity.
+5. A final `ready`/`continue` handshake occurs after exclusive open and before
+   the first byte. Cancellation or a disconnect before `continue` aborts with zero
+   writes. Once writing starts, progress write failures are ignored so loss of
+   the display cannot interrupt flush or full read-back verification.
+6. Success requires complete byte-for-byte read-back verification and a
+   successful helper exit. Errors remain visible until dismissed and a failed
+   write is never reported as successful. The terminal is reclaimed after the
+   helper joins.
+
+The normal-user frontend binds the activation intent to the displayed path,
+full media snapshot, verified immutable image digest and size, and presentation
+generation. Selection, highlighting, image swaps, popup dismissal, tab change,
+replacement at the same path, cancellation and authorization refusal invalidate
+that intent. There is no typed device-path dialog and no second confirmation
+prompt. The image browser, overlay processing, composition and verification
+continue as the normal user.
 
 Transfer writes the image sequentially, flushes device caches, then reads every
 byte back and compares it with the image snapshot. Progress reports bytes,
 speed, percentage and ETA. Cancellation is accepted only before writing starts;
 once writing, flushing or read-back begins, cancellation is refused to avoid
-leaving an unverified partial write. Errors remain visible until dismissed and a
-failed write is never reported as successful. Images larger than 1 GiB are
-refused for flashing because the original tool's memory bound is preserved.
+leaving an unverified partial write. Images larger than 1 GiB are refused for
+flashing because the original tool's memory bound is preserved.
 
 ## Composition safety
 
@@ -83,40 +121,49 @@ classified as official release images.
 
 ## Single-action consent boundary review
 
-Status: **rollout blocked for replacing exact-path confirmation** (reviewed
-against the ticket 17 boundary). The live path still requires the exact typed
-device path in the privileged helper.
+Status: **reviewed single-action cutover implemented** for `rf-9fa.17` through
+`rf-9fa.20`. The earlier blocked disposition was resolved by making the
+privileged helper the independent interactive observer of the final Flash key
+while the TUI is frozen on the rendered warning. The legacy typed path prompt
+and its duplicate dialog were removed after the replacement enforcement and
+negative tests passed.
 
-The current trust split is deliberate: the normal-user TUI owns the terminal
-and decides which control was activated; `sudo` launches a separate helper
-which revalidates the media and reads its own interactive confirmation from the
-terminal before accepting the SHA-256 checked image snapshot. A TUI boolean, a
-CLI flag, an argv token, a pipe message, an auto-filled path or an `isatty`
-check would only prove what the caller claims, not what the user physically
-activated. No trusted interactive component currently observes the TUI Flash
-activation independently of the TUI process. Until a privileged broker owns
-the activation itself, replacing the exact-path gate would weaken the
-destructive-action boundary. Single-action cutover therefore remains blocked;
-the existing helper gate is unchanged.
-
-### Proposed single-action state/event table
+### State/event table
 
 | State | Event | Required check | Result |
 |---|---|---|---|
 | Idle / unselected | Highlight or insert | Passive only | Stay unselected; no request |
-| Idle / unselected | Explicit selection (Enter) | Eligible snapshot fits verified image | `Selected`; never write |
-| Selected | Flash activation (fresh Press) | Rendered control + warning + exact image digest/size + full media snapshot + presentation generation; interactive component observes Press | One-shot intent created |
-| Selected | Release, Repeat, popup close, tab switch, stale generation | Same press must be fresh Press and current | No intent / cancelled |
-| Intent armed | Repeated Enter / duplicate activation | Intent already armed | Deny; no second intent |
-| Intent armed | Image swap, media removal/replacement, identity/capacity/mount/topology change, auth refusal, cancellation | Recompute displayed binding and generation | Invalidate intent; return unselected |
-| Intent armed | Forged/replayed token or noninteractive helper | Independent interactive observation + single-use token + current snapshot/digest | Deny; zero writes |
-| Authorized session | Final pre-write gate | Recheck eligibility, disk sequence, mounts, exclusive no-follow open, snapshot digest/size, final cancellation | Write once or reject before first byte |
-| Writing started | Display loss / disconnect | Helper retains device and finishes flush + read-back | Success only after complete read-back and helper exit |
-| Terminal | Helper exit / auth refusal / cancellation | Reclaim tty settings after join | Usable terminal; single error |
+| Idle / unselected | Explicit selection (Press Enter on Destination) | Eligible snapshot fits verified image | `Selected`; focus moves to Flash; never write |
+| Selected / Flash focused | Arm helper | Read-only fingerprint probe, terminal + private socket, current snapshot and verified image binding | Helper armed; no mounts, no write |
+| Displayed warning | Helper waits for fresh terminal key | Warning rendered and TUI event loop blocked; queued input flushed before helper reads | Waiting for independent key; pipe/bool/token/argv cannot activate |
+| Displayed warning | Fresh Enter observed by helper | Plain Press; helper-owned terminal event | One-shot activation; repeat input flushed |
+| Displayed warning | Esc / Ctrl+C | Helper-owned terminal event | Cancelled; zero writes; destination retained |
+| Displayed warning | Navigation key | Helper-owned terminal event | Forwarded to TUI; helper exits; zero writes |
+| Armed / selected | Release, Repeat, popup close, tab switch, stale generation | Same press must be fresh Press and current | No intent / cancelled |
+| Armed | Image swap, media removal/replacement, identity/capacity/mount/topology change, auth refusal, cancellation | Recompute displayed binding and generation | Invalidate intent; return unselected |
+| Activated | Duplicate/replayed pipe message or malformed/tampered snapshot | Single SHA-256 bound snapshot, complete `verified` marker, no replay | Reject; zero writes |
+| Post-snapshot | Identity revalidation fails | Fresh card fingerprint scan required | Abort before pre-write gate; zero writes |
+| Final gate | Pre-write `continue` missing or cancellation | Exclusive open, mount preparation, final cancellation check, helper/receiver handshake | Write once or reject before first byte |
+| Writing started | Display loss / disconnect | Helper retains device and ignores progress-write errors | Continue flush + read-back; success only after complete read-back and helper exit |
+| Terminal | Helper exit / auth refusal / cancellation | Reclaim tty settings after join | Usable terminal; single visible failure/notice |
 
-### Executable negative checks
+### Executable checks
 
-`device_session_ut.rs` models the proposed gate as a pure state machine and
-asserts denial for repeated Enter, popup dismissal, noninteractive helper
-invocation, forged requests, replay, image swap and same-path media
-replacement. These tests do not change the live exact-path confirmation path.
+`tools/raven-flash/src/device_session_ut.rs` exercises the production activation
+protocol with fake device effects and a private pseudo-terminal. It covers:
+
+- independent fresh Enter observation plus flush-before-key and
+  flush-after-activation for queued/held repeats on a real private PTY;
+- zero writes for Escape, Ctrl+C, navigation keys, forged pipe messages,
+  tampered/truncated snapshots, stale media, cancellation before the pre-write
+  handshake and non-interactive helper entry combinations;
+- display loss after `continue` still completing flush and read-back;
+- complete read-back without a successful helper exit rejected;
+- one authorization/session trace for mounted and unmounted media with ordered
+  identity, mount preparation, exclusive open, final handshake, write, flush,
+  read-back and completion events.
+
+`tools/raven-flash/src/tui/app_ut.rs` and `terminal_ut.py` drive the complete
+open → select → Flash → simulated write path and auth refusal, helper disconnect,
+cancellation and verification failure on a private pseudo-terminal with a fake
+backend/session and no sudo or real device.

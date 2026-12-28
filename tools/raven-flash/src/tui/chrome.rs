@@ -27,13 +27,21 @@ pub struct WindowLayout {
     pub content: Rect,
     /// Reserved action/warning row, when available.
     pub action: Option<Rect>,
+    /// Reserved transient notice row, when a notice is present.
+    pub notice: Option<Rect>,
     /// Contextual shortcut footer.
     pub footer: Rect,
 }
 
 impl WindowLayout {
     /// Partition the canvas and its inner body without underflow at any size.
-    pub fn new(canvas: Rect, body: Rect, show_tabs: bool, show_action: bool) -> Self {
+    pub fn new(
+        canvas: Rect,
+        body: Rect,
+        show_tabs: bool,
+        show_action: bool,
+        show_notice: bool,
+    ) -> Self {
         let header = Rect {
             height: canvas.height.min(1),
             ..canvas
@@ -87,6 +95,19 @@ impl WindowLayout {
             None
         };
 
+        let notice = if show_notice && remaining > 0 {
+            let row = Rect {
+                x: body.x,
+                y: y.saturating_add(remaining).saturating_sub(1),
+                width: body.width,
+                height: 1,
+            };
+            remaining -= 1;
+            Some(row)
+        } else {
+            None
+        };
+
         let content = Rect {
             x: body.x,
             y,
@@ -98,6 +119,7 @@ impl WindowLayout {
             tabs,
             content,
             action,
+            notice,
             footer,
         }
     }
@@ -146,7 +168,7 @@ mod tests {
                     width.saturating_sub(2),
                     height.saturating_sub(2),
                 );
-                let layout = WindowLayout::new(canvas, inner, true, true);
+                let layout = WindowLayout::new(canvas, inner, true, true, true);
                 assert!(layout.content.x >= inner.x);
                 assert!(layout.content.y >= inner.y);
                 assert!(layout.content.bottom() <= inner.bottom());

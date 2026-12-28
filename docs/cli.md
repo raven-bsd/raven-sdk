@@ -25,8 +25,8 @@ command exits with code 2 and suggests the non-interactive commands.
 ### `raven-flash IMAGE [--overlay DIRECTORY ...]`
 
 Launches the TUI with the base image and optional ordered overlays preselected.
-There is no positional destination: the user selects a card and confirms its
-exact path in the TUI.
+There is no positional destination or direct destination flag: the user selects
+one card in the TUI, then presses the displayed Flash action once.
 
 ### `raven-flash list [--verbose]`
 
@@ -116,14 +116,16 @@ section and can be reopened with `s`.
 On **Flash**, Tab moves between Browse, Destination and the path-labelled Flash
 control. Arrow keys preview the highlighted destination without selecting it;
 Enter explicitly selects one destination and focuses Flash when the image and
-capacity are ready. The warning and exact device path are shown together. The
-current helper confirmation still requires typing the exact device path once;
-single-action cutover remains blocked pending the documented independent
-consent review. The destination is rechecked and all written bytes are read
-back before the dedicated result screen offers Done, Flash another or Quit.
-Flash another keeps the verified image, clears the destination and requires a
-fresh explicit selection. Save-only results report the saved location and
-never show card-removal advice.
+capacity are ready. The warning and exact device path are shown together. On
+the focused Flash action, a single fresh Enter is observed directly by the
+privileged helper while the TUI is frozen on the rendered warning; queued
+repeats are flushed, Escape cancels and navigation keys are forwarded without a
+write. No typed device path or second confirmation prompt is used. The
+destination and immutable image snapshot are bound to the activation, rechecked
+after the snapshot, and all written bytes are read back before the dedicated
+result screen offers Done, Flash another or Quit. Flash another keeps the
+verified image, clears the destination and requires a fresh explicit selection.
+Save-only results report the saved location and never show card-removal advice.
 
 On **Customise**, ordered overlays can be added, removed and reordered from the
 active Tab focus. Saving publishes a new non-colliding output name such as
@@ -134,7 +136,10 @@ deletions, `u` undoes them, `d` opens changes, `e` exports a final removal
 manifest). `d` opens the searchable changes popup with All, Added, Modified,
 Deleted and Conflicts tabs; Enter on a change shows a bounded unified text diff
 or binary metadata. `i` opens image details or the selected destination's
-read-only media inspector.
+read-only media inspector (Overview, Partitions, Files); in Files, Up/Down
+select an entry, Enter opens a directory or bounded file preview, Backspace
+returns to the parent/listing, and `[`/`]` switches partitions for the captured
+snapshot without mounting media.
 
 - `Tab` / `Shift+Tab` — move focus between visible controls on the active tab.
 - `Left` / `Right` — switch between Flash and Customise tabs outside editors.
@@ -142,15 +147,18 @@ read-only media inspector.
 - `Enter` — activate the focused control; on Destination it explicitly selects
   one card (there is no default selection).
 - `Esc` — back, cancel, dismiss or Done; popup closing keys never leak to an
-  underlying destructive action. Empty Enter or Esc during confirmation cancels.
+  underlying destructive action. Escape during the armed Flash activation cancels
+  before writing.
 - `F1` — contextual help. `v` — scrollable diagnostics. `q` — quit when no
   write is active.
 - Browser: `p` edits a direct path, `~` opens home, `Ctrl+U` clears the path,
   `Left`/`Backspace` goes to the parent, Esc cancels; `r` reloads only the
   opened directory. No automatic device scan happens from the browser.
-- Confirmation: type the exact device path shown for the selected card and
-  press Enter; wrong paths remain in the dialog with an inline error. There is
-  no force mode and no default confirmation.
+- Confirmation: after selecting a card, press the displayed Flash action once.
+  The privileged helper independently reads that fresh terminal Enter while the
+  warning is displayed; no typed path, repeated prompt, force mode or default
+  confirmation exists. Auth refusal, cancellation, disconnect and repeat keys
+  never authorize a write.
 - Progress: `Esc` cancels only before writing starts; once writing, flushing or
   read-back begins, cancellation is refused for card safety. Measured synced
   batches, rate, ETA and elapsed time are shown; unknown rates hide ETA.

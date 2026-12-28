@@ -306,7 +306,9 @@ pub fn discover_devices(
 
 /// Read-only TUI inventory. Probe failures are shown separately from eligible cards.
 pub fn device_inventory(minimum: u64) -> Result<(Vec<Device>, Vec<String>)> {
-    device_inventory_with(minimum, |_, _| bail!("press r to authorize card access"))
+    device_inventory_with(minimum, |_, _| {
+        bail!("card authorization required for explicit device access")
+    })
 }
 
 /// Request a privileged read-only probe only when the local probe lacks access.
@@ -323,25 +325,6 @@ pub fn passive_media_inventory(
     minimum: u64,
 ) -> Result<(Vec<MediaSnapshot>, Vec<MediaNotice>, Vec<String>)> {
     linux::media_inventory_live(minimum)
-}
-
-/// Validate the exact device-path confirmation.
-///
-/// Empty input (Enter) cancels without changing anything. Any other input must
-/// be a newline-terminated exact path matching exactly one eligible device.
-pub fn confirm_destination<'a>(input: &str, devices: &'a [Device]) -> Result<Option<&'a Device>> {
-    if matches!(input, "" | "\n") {
-        return Ok(None);
-    }
-    let path = input
-        .strip_suffix('\n')
-        .context("incomplete device path; cancelled")?;
-    let mut matches = devices.iter().filter(|device| device.path == path);
-    let device = matches
-        .next()
-        .context("device path does not match an eligible card; cancelled")?;
-    ensure!(matches.next().is_none(), "ambiguous device path; cancelled");
-    Ok(Some(device))
 }
 
 /// Flash stage reported to a progress observer.
