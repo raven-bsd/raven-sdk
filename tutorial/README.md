@@ -20,8 +20,7 @@ tutorial/
 │   ├── etc/raven-demo.conf
 │   ├── usr/share/raven-demo/message.txt
 │   └── usr/bin/               generated binary + symlink staged here
-├── build-overlay.sh           cross-compile + patch + stage into overlay
-└── tools/patch-textrel/       host helper for the precompiled aarch64 std textrel
+└── build-overlay.sh           cross-compile and stage into overlay
 ```
 
 ## Prerequisites
@@ -128,13 +127,7 @@ What the script does:
    - linker wrapper `userland/linker/rust-lld-dynamic.sh`;
    - dynamic linker `/usr/libexec/ld-elf.so.1`, image base `0x400000`,
      4 KiB page alignment, `-lc` and the sysroot library paths.
-3. Patches the binary with `tutorial/tools/patch-textrel`. The current
-   precompiled AArch64 Rust `std` carries text relocations; RavenBSD's loader
-   rejects `DF_TEXTREL`. The helper applies the same rewrite as RavenBSD's
-   build tooling (clears `DT_TEXTREL`/`DF_TEXTREL` and makes the affected
-   read-only load segment writable). If the toolchain later ships PIC `std`,
-   the helper reports that no textrel flag is present.
-4. Installs the result as `tutorial/overlay/usr/bin/raven-demo` with mode 0755.
+3. Installs the result as `tutorial/overlay/usr/bin/raven-demo` with mode 0755.
 
 Verify the produced executable:
 
@@ -156,8 +149,9 @@ Machine: AArch64
 NEEDED:  Shared library: [libc.so.1]
 ```
 
-There must be no `TEXTREL` entry after the patch. The cross-build output lives
-under `tutorial/build/` and is ignored by Git.
+There must be no `TEXTREL` entry. The build must produce a clean dynamic PIE
+without post-link binary rewriting. The cross-build output lives under
+`tutorial/build/` and is ignored by Git.
 
 ## 3. Put it into an overlay
 

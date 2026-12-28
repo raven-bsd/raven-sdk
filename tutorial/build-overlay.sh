@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
 #
-# Cross-compile tutorial/demo-app for RavenBSD (aarch64), patch the precompiled
-# aarch64 std text relocations and stage the binary into tutorial/overlay.
+# Cross-compile tutorial/demo-app for RavenBSD (aarch64) and stage the binary
+# into tutorial/overlay.
 
 set -eu
 
@@ -55,7 +55,6 @@ flags="$flags -C link-arg=/usr/libexec/ld-elf.so.1"
 flags="$flags -C link-arg=--image-base=0x400000"
 flags="$flags -C link-arg=-z -C link-arg=max-page-size=4096"
 flags="$flags -C link-arg=-z -C link-arg=common-page-size=4096"
-flags="$flags -C link-arg=-z -C link-arg=notext"
 flags="$flags -C link-arg=-L$sysroot/lib"
 flags="$flags -C link-arg=-L$sysroot/usr/lib"
 flags="$flags -C link-arg=--allow-shlib-undefined"
@@ -79,15 +78,6 @@ if [ ! -f "$artifact" ]; then
     echo "build-overlay: expected artifact missing: $artifact" >&2
     exit 1
 fi
-
-echo "==> patching aarch64 textrel flags"
-(
-    cd "$tutorial"
-    cargo run --quiet \
-        --manifest-path "$tutorial/tools/patch-textrel/Cargo.toml" \
-        --target-dir "$tutorial/build/host" \
-        -- "$artifact"
-)
 
 mkdir -p "$tutorial/overlay/usr/bin"
 install -m 0755 "$artifact" "$tutorial/overlay/usr/bin/raven-demo"

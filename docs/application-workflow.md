@@ -13,6 +13,10 @@
   not contain demo-specific or Cargo-specific actions.
 - **Original images are never modified.** Composition always writes a separate
   output image and sidecars.
+- **No binary-rewriting workarounds.** Do not post-process linked ELF files to
+  hide linker flags such as `TEXTREL`. If the toolchain emits an invalid ELF,
+  fix the toolchain, target specification or link flags and verify the output
+  directly.
 
 ## Shared libraries in overlays
 
