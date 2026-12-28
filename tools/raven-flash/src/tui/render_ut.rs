@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::*;
+use crate::tui::app::ProgressState;
 use crate::tui::app::{BrowserPurpose, ControlId};
 use crate::tui::theme::DashboardTheme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use raven_flash_core::{DeployResult, Device};
+use raven_flash_core::{DeployRequest, DeployResult, Device, Stage};
 use raven_sdk_e2e::{build_image, write_official_sidecars, write_overlay_file};
 use std::fs;
 use std::path::PathBuf;
@@ -334,6 +335,129 @@ fn image_information_popup_shows_verification_details() {
     assert!(app.modal.is_none());
 }
 
+fn progress_app(total: u64, done: u64, stage: Stage) -> App {
+    let mut app = App::new(false, DashboardTheme::default());
+    app.screen = Screen::Progress;
+    app.progress = Some(ProgressState {
+        request: DeployRequest {
+            image: PathBuf::from("ravenbsd-rpi4-0.1-release-custom.img"),
+            overlays: Vec::new(),
+            output: None,
+            flash: true,
+            device: Some(Device::synthetic(
+                "sdc",
+                "Genesys Logic",
+                "SD Reader",
+                16 << 30,
+                &[],
+            )),
+        },
+        stage,
+        done,
+        total,
+        message: "Writing image".into(),
+        bytes_per_second: 18.4 * 1_048_576.0,
+        eta_seconds: 9.0,
+        cancel_requested: false,
+        cancelled: false,
+        started_at: std::time::Instant::now(),
+        elapsed_seconds: 18.0,
+    });
+    app
+}
+
+#[test]
+fn progress_meter_fills_gradient_by_synchronized_fraction() {
+    let total = 1000;
+    let mut previous_filled = 0usize;
+    for (percent, done) in [(0, 0), (1, 10), (50, 500), (99, 990), (100, 1000)] {
+        let app = progress_app(total, done, Stage::Writing);
+        let text = render_app(&app, 90, 30);
+        let meter_row = text
+            .lines()
+            .find(|line| line.contains('■') || line.contains('□'))
+            .expect("meter row");
+        let filled = meter_row.chars().filter(|ch| *ch == '■').count();
+        let empty = meter_row.chars().filter(|ch| *ch == '□').count();
+        assert!(filled >= previous_filled);
+        assert!(filled + empty > 10);
+        if percent == 0 {
+            assert_eq!(filled, 0);
+        } else if percent == 100 {
+            assert_eq!(empty, 0);
+        } else {
+            assert!(filled > 0 && empty > 0, "percent {percent}");
+        }
+        assert!(text.contains(&format!("{percent:>3}%")));
+        previous_filled = filled;
+    }
+    let app = progress_app(total, 500, Stage::Writing);
+    let terminal = render_terminal(&app, 90, 30);
+    let buffer = terminal.backend().buffer();
+    let mut colors = Vec::new();
+    for y in 0..30 {
+        for x in 0..90 {
+            if let Some(cell) = buffer.cell((x, y))
+                && cell.symbol() == "■"
+            {
+                colors.push((y, x, cell.fg));
+            }
+        }
+    }
+    assert!(colors.len() > 5);
+    let first = colors.first().unwrap().2;
+    let last = colors.last().unwrap().2;
+    assert_ne!(
+        first, last,
+        "fire gradient must progress across filled cells"
+    );
+    let mut reloaded = app;
+    reloaded.theme.flame[0] = Color::Indexed(202);
+    reloaded.theme.error[0] = Color::Indexed(88);
+    let terminal = render_terminal(&reloaded, 90, 30);
+    let buffer = terminal.backend().buffer();
+    let mut changed = false;
+    for (y, x, color) in &colors {
+        if buffer.cell((*x, *y)).is_some_and(|cell| cell.fg != *color) {
+            changed = true;
+            break;
+        }
+    }
+    assert!(changed, "theme reload must change meter colours");
+}
+
+#[test]
+fn progress_omits_unused_overlay_and_hides_unknown_eta() {
+    let mut app = progress_app(1000, 500, Stage::VerifyingImage);
+    app.progress.as_mut().unwrap().bytes_per_second = 0.0;
+    app.progress.as_mut().unwrap().eta_seconds = 0.0;
+    let text = render_app(&app, 90, 30);
+    assert!(text.contains("Verifying written data") || text.contains("Verifying image"));
+    assert!(!text.contains("Applying overlay"));
+    assert!(!text.contains("ETA"));
+    app.progress.as_mut().unwrap().bytes_per_second = f64::NAN;
+    let text = render_app(&app, 80, 24);
+    assert!(!text.contains("NaN"));
+    assert!(!text.contains("MiB/s"));
+}
+
+#[test]
+fn progress_elapsed_time_advances_deterministically() {
+    let mut app = progress_app(1000, 500, Stage::Writing);
+    app.progress.as_mut().unwrap().started_at =
+        std::time::Instant::now() - std::time::Duration::from_secs(3);
+    app.progress.as_mut().unwrap().elapsed_seconds = 0.0;
+    app.update_progress_clock();
+    let elapsed = app.progress.as_ref().unwrap().elapsed_seconds;
+    assert!(elapsed >= 3.0 && elapsed.is_finite());
+    app.progress.as_mut().unwrap().started_at = std::time::Instant::now();
+    app.update_progress_clock();
+    assert_eq!(app.progress.as_ref().unwrap().elapsed_seconds, elapsed);
+    for (w, h) in [(1, 1), (10, 4), (20, 8), (80, 24)] {
+        let _ = render_app(&app, w, h);
+    }
+}
+
 #[test]
 fn quit_modal_matches_rtop_yes_no_buttons() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
@@ -432,13 +556,13 @@ fn browser_preview_progress_and_modals_render_required_content() {
     let text = render_app(&app, 110, 36);
     assert!(text.contains("Deploy"));
     assert!(text.contains("Preparing image"));
-    assert!(text.contains("Applying overlay"));
     assert!(text.contains("Verifying image"));
     assert!(text.contains("Writing"));
     assert!(text.contains("Full read-back verification"));
     assert!(text.contains("50%"));
     assert!(text.contains("MiB/s"));
     assert!(text.contains("ETA"));
+    assert!(!text.contains("Applying overlay (not required)"));
     app.finish_deploy(Ok(DeployResult {
         image_path: PathBuf::from("/tmp/out.img"),
         composed: None,

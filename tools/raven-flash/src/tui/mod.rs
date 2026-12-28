@@ -10,6 +10,7 @@ pub mod chrome;
 pub mod customise;
 pub mod flash_tab;
 pub mod history;
+pub mod progress;
 pub mod render;
 pub mod theme;
 
@@ -485,6 +486,12 @@ fn run_loop(
             }
             if app.should_quit {
                 return Ok(());
+            }
+            if app.progress.is_some() {
+                app.update_progress_clock();
+                if worker.is_some() {
+                    dirty = true;
+                }
             }
             if dirty {
                 crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;

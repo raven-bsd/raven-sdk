@@ -17,11 +17,10 @@ use ratatui_glamour::{
     color::{blend_1d, indexed_to_rgb, sample_gradient},
     surface::{centered_rect, render_gradient_rounded_panel},
 };
-use raven_flash_core::{Stage, human_bytes};
 use raven_overlay::ChangeKind;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Modal, ProgressState, Screen, YesNo};
+use super::app::{App, Modal, Screen, YesNo};
 use super::chrome;
 use super::theme::{DashboardTheme, gradient};
 
@@ -92,7 +91,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             super::browser::render_popup(buf, canvas, app);
         }
         Screen::Preview => render_preview(buf, body, app),
-        Screen::Progress => render_progress(buf, body, app),
+        Screen::Progress => super::progress::render(buf, body, app),
     }
     if let Some(modal) = &app.modal {
         render_modal(buf, canvas, app, modal);
@@ -292,207 +291,6 @@ fn render_preview(buf: &mut Buffer, body: Rect, app: &App) {
         },
         &lines,
         0,
-    );
-}
-
-fn render_progress(buf: &mut Buffer, body: Rect, app: &App) {
-    let theme = app.theme;
-    let Some(progress) = app.progress.as_ref() else {
-        return;
-    };
-    let header = Rect {
-        height: 1.min(body.height),
-        ..body
-    };
-    section_rule(
-        buf,
-        header,
-        app,
-        "Deploy",
-        &format!(
-            "{}  ·  {}",
-            progress.stage.label(),
-            progress.request.image.display()
-        ),
-    );
-    let content = inset(Rect {
-        y: body.y + header.height,
-        height: body.height.saturating_sub(header.height),
-        ..body
-    });
-    let stages = Stage::all();
-    let current_index = stages
-        .iter()
-        .position(|stage| *stage == progress.stage)
-        .unwrap_or(0);
-    let mut y = content.y;
-    for (index, stage) in stages.iter().enumerate() {
-        if y >= content.bottom() {
-            break;
-        }
-        let skipped = stage == &Stage::ApplyingOverlay && progress.request.overlays.is_empty();
-        let (symbol, color) = if index < current_index || progress.stage == Stage::Complete {
-            (glyph(app.ascii, "●", "*"), theme.success[1])
-        } else if index == current_index {
-            (glyph(app.ascii, "▶", ">"), theme.primary)
-        } else {
-            (glyph(app.ascii, "○", " "), theme.muted)
-        };
-        let label = if skipped {
-            format!("{} (not required)", stage.label())
-        } else {
-            stage.label().to_owned()
-        };
-        let style = if index == current_index {
-            Style::new().fg(theme.fg).bg(theme.selected)
-        } else {
-            Style::new().fg(if index < current_index {
-                theme.fg
-            } else {
-                theme.muted
-            })
-        };
-        fill_row(buf, content, y, style);
-        put(
-            buf,
-            content.x,
-            y,
-            content.width,
-            &format!("{symbol} {label}"),
-            if index == current_index {
-                Style::new().fg(color).bg(theme.selected)
-            } else {
-                Style::new().fg(color)
-            },
-        );
-        y += 1;
-    }
-    y = y.saturating_add(1);
-    if y < content.bottom() {
-        let message = if progress.cancel_requested {
-            "Cancellation requested — cleaning up...".to_owned()
-        } else if !progress.message.is_empty() {
-            progress.message.clone()
-        } else {
-            progress.stage.label().to_owned()
-        };
-        put(
-            buf,
-            content.x,
-            y,
-            content.width,
-            &message,
-            Style::new().fg(theme.fg),
-        );
-        y += 1;
-    }
-    if y < content.bottom() {
-        if let Some(percent) = percent_of(progress) {
-            draw_meter(buf, content, y, app, percent as f32, progress.stage.label());
-            y += 1;
-            let transferred = if progress.total > 0 {
-                format!(
-                    "{} / {}",
-                    human_bytes(progress.done),
-                    human_bytes(progress.total)
-                )
-            } else {
-                human_bytes(progress.done)
-            };
-            let speed = if progress.bytes_per_second > 0.0 {
-                format!("  ·  {:.1} MiB/s", progress.bytes_per_second / 1_048_576.0)
-            } else {
-                String::new()
-            };
-            let eta = if progress.eta_seconds > 0.0 && progress.bytes_per_second > 0.0 {
-                format!("  ·  ETA {:.0}s", progress.eta_seconds)
-            } else {
-                String::new()
-            };
-            if y < content.bottom() {
-                put(
-                    buf,
-                    content.x,
-                    y,
-                    content.width,
-                    &format!("{transferred}{speed}{eta}"),
-                    Style::new().fg(theme.muted),
-                );
-            }
-        } else {
-            put(
-                buf,
-                content.x,
-                y,
-                content.width,
-                &format!("Stage: {}", progress.stage.label()),
-                Style::new().fg(theme.muted),
-            );
-        }
-    }
-    if let Some(notice) = &app.notice
-        && content.height > 8
-    {
-        put(
-            buf,
-            content.x,
-            content.bottom().saturating_sub(1),
-            content.width,
-            notice,
-            Style::new().fg(theme.warning[1]),
-        );
-    }
-}
-
-fn percent_of(progress: &ProgressState) -> Option<u8> {
-    if progress.total == 0 {
-        return None;
-    }
-    Some(((progress.done.min(progress.total) * 100) / progress.total) as u8)
-}
-
-fn draw_meter(buf: &mut Buffer, area: Rect, y: u16, app: &App, pct: f32, label: &str) {
-    let theme = app.theme;
-    let x = area.x
-        + put(
-            buf,
-            area.x,
-            y,
-            area.width,
-            label,
-            Style::new().fg(theme.success[1]),
-        );
-    if area.right().saturating_sub(x) < 10 {
-        return;
-    }
-    let value = format!("{pct:>3.0}%");
-    let width = area.right() - x - 7;
-    let bands = [
-        theme.processing[2],
-        theme.processing[4],
-        theme.warning[1],
-        theme.error[0],
-        theme.error[2],
-    ];
-    let color = bands[((pct.max(0.0) / 20.0) as usize).min(4)];
-    let filled = (f32::from(width) * pct.clamp(0.0, 100.0) / 100.0).round() as u16;
-    for index in 0..width {
-        put(
-            buf,
-            x + 1 + index,
-            y,
-            1,
-            glyph(app.ascii, "■", "#"),
-            Style::new().fg(if index < filled { color } else { theme.divider }),
-        );
-    }
-    put(
-        buf,
-        area.right() - 5,
-        y,
-        5,
-        &value,
-        Style::new().fg(theme.fg),
     );
 }
 

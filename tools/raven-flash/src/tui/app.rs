@@ -314,6 +314,10 @@ pub struct ProgressState {
     pub cancel_requested: bool,
     /// Last observed transfer progress for footer.
     pub cancelled: bool,
+    /// Monotonic start of the active operation.
+    pub started_at: std::time::Instant,
+    /// Measured elapsed time in seconds.
+    pub elapsed_seconds: f64,
 }
 
 /// Terminal-independent application state.
@@ -1579,10 +1583,22 @@ impl App {
             eta_seconds: 0.0,
             cancel_requested: false,
             cancelled: false,
+            started_at: std::time::Instant::now(),
+            elapsed_seconds: 0.0,
         });
         self.pending_worker = Some(request);
         self.modal = None;
         self.screen = Screen::Progress;
+    }
+
+    /// Advance the measured operation clock while work is pending.
+    pub fn update_progress_clock(&mut self) {
+        if let Some(progress) = self.progress.as_mut() {
+            let measured = progress.started_at.elapsed().as_secs_f64();
+            if measured.is_finite() && measured > progress.elapsed_seconds {
+                progress.elapsed_seconds = measured;
+            }
+        }
     }
 
     /// Apply one progress sample from the worker.
