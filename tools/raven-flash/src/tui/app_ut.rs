@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: BSD-3-Clause
+use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use raven_flash_core::Stage;
+use raven_sdk_e2e::{Fixture, build_image, write_official_sidecars, write_overlay_file};
+use std::fs;
+use std::sync::atomic::Ordering;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn key_ctrl(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::CONTROL)
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_key(key(code));
+}
+
+fn press_ctrl(app: &mut App, code: KeyCode) {
+    app.on_key(key_ctrl(code));
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        app.on_key(key(KeyCode::Char(ch)));
+    }
+}
+
+fn base_app() -> App {
+    App::new(false, DashboardTheme::default())
+}
+
+struct Workspace {
+    fixture: Fixture,
+    overlay_one: PathBuf,
+    overlay_two: PathBuf,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+fn workspace(machine: u16, sidecars: bool) -> Workspace {
+    let fixture = build_image(8 * 1024 * 1024, machine, |host| {
+        write_overlay_file(host, "etc/one.conf", b"base\n", 0o644);
+    });
+    if sidecars {
+        write_official_sidecars(&fixture);
+    }
+    let one = tempfile::tempdir().unwrap();
+    let overlay_one = one.path().join("overlay-one");
+    write_overlay_file(&overlay_one, "etc/one.conf", b"one\n", 0o644);
+    write_overlay_file(&overlay_one, "usr/bin/tool", b"#!/usr/bin/sh\n", 0o755);
+    let two = tempfile::tempdir().unwrap();
+    let overlay_two = two.path().join("overlay-two");
+    write_overlay_file(&overlay_two, "etc/two.conf", b"two\n", 0o644);
+    write_overlay_file(&overlay_two, "etc/one.conf", b"two wins\n", 0o644);
+    Workspace {
+        fixture,
+        overlay_one,
+        overlay_two,
+        _dirs: vec![one, two],
+    }
+}
+
+fn action_index(app: &App, id: ActionId) -> usize {
+    app.actions()
+        .iter()
+        .position(|action| action.id == id)
+        .expect("action present")
+}
+
+fn activate_action(app: &mut App, id: ActionId) {
+    app.focus = MainFocus::Actions;
+    app.action_index = action_index(app, id);
+    press(app, KeyCode::Enter);
+}
+
+fn ready_app(sidecars: bool) -> (Workspace, App) {
+    let workspace = workspace(183, sidecars);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    app.add_overlay(workspace.overlay_one.clone());
+    (workspace, app)
+}
+
+#[test]
+fn browser_navigates_opened_directory_and_selects_image() {
+    let workspace = workspace(183, false);
+    let browse = tempfile::tempdir().unwrap();
+    let image_dir = browse.path().join("images");
+    fs::create_dir_all(&image_dir).unwrap();
+    fs::copy(&workspace.fixture.image, image_dir.join("pick.img")).unwrap();
+    let nested = image_dir.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("hidden-entry.img"), b"not enumerated").unwrap();
+
+    let mut app = base_app();
+    app.open_browser(BrowserPurpose::Image);
+    assert_eq!(app.screen, Screen::Browser);
+    press(&mut app, KeyCode::Char('p'));
+    press_ctrl(&mut app, KeyCode::Char('u'));
+    type_text(&mut app, &image_dir.to_string_lossy());
+    press(&mut app, KeyCode::Enter);
+    let browser = app.browser_state().unwrap();
+    let names: Vec<&str> = browser
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert!(names.contains(&"pick.img"));
+    assert!(names.contains(&"nested/"));
+    // Only the opened directory was enumerated, never recursively.
+    assert!(!names.iter().any(|name| name.contains("hidden-entry")));
+    let pick_index = browser
+        .entries
+        .iter()
+        .position(|entry| entry.name == "pick.img")
+        .unwrap();
+    for _ in 0..pick_index {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
+    assert!(app.base.is_some());
+    assert!(app.base_error.is_none());
+    assert!(app.overlays.is_empty());
+    assert_eq!(
+        app.actions()
+            .iter()
+            .filter(|a| a.id == ActionId::Save)
+            .count(),
+        1
+    );
+    assert!(
+        !app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Save)
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn browser_direct_path_and_errors_do_not_change_selection() {
+    let workspace = workspace(183, false);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    app.open_browser(BrowserPurpose::Overlay);
+    press(&mut app, KeyCode::Char('p'));
+    press_ctrl(&mut app, KeyCode::Char('u'));
+    type_text(&mut app, "/definitely/not/a/real/path");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.browser_state().unwrap().error.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.browser_state().unwrap().path_input.is_none());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Main);
+
+    app.open_browser(BrowserPurpose::Overlay);
+    press(&mut app, KeyCode::Char('p'));
+    press_ctrl(&mut app, KeyCode::Char('u'));
+    type_text(&mut app, &workspace.overlay_one.to_string_lossy());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.overlays, vec![workspace.overlay_one.clone()]);
+}
+
+#[test]
+fn overlay_add_reorder_remove_and_preview_transitions() {
+    let (workspace, mut app) = ready_app(false);
+    app.add_overlay(workspace.overlay_two.clone());
+    app.recompute_plan();
+    assert_eq!(app.overlays.len(), 2);
+    let plan = app.plan.as_ref().unwrap();
+    let conflict = plan
+        .changes
+        .iter()
+        .find(|change| change.path == "/etc/one.conf")
+        .unwrap();
+    assert_eq!(conflict.kind, raven_overlay::ChangeKind::Replaced);
+    assert_eq!(conflict.overlay_index, Some(2));
+
+    // Later overlay wins; moving it up reverses precedence deterministically.
+    activate_action(&mut app, ActionId::MoveOverlayUp);
+    assert_eq!(app.overlays[0], workspace.overlay_two);
+    assert_eq!(app.selected_overlay, 0);
+
+    activate_action(&mut app, ActionId::Preview);
+    assert_eq!(app.screen, Screen::Preview);
+    let count = app.plan.as_ref().unwrap().changes.len();
+    press(&mut app, KeyCode::Down);
+    assert!(app.preview_selected <= count.saturating_sub(1));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Main);
+
+    activate_action(&mut app, ActionId::RemoveOverlay);
+    assert_eq!(app.overlays, vec![workspace.overlay_one.clone()]);
+    assert!(app.plan.is_some());
+
+    // Removing the final overlay clears the plan.
+    activate_action(&mut app, ActionId::RemoveOverlay);
+    assert!(app.overlays.is_empty());
+    assert!(app.plan.is_none());
+    assert!(
+        !app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Preview)
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn preview_shows_conflicting_and_invalid_entries_as_blocking() {
+    let workspace = workspace(183, false);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    let bad = tempfile::tempdir().unwrap();
+    let bad_root = bad.path().join("bad");
+    write_overlay_file(&bad_root, "usr", b"file where dir exists\n", 0o644);
+    app.add_overlay(bad_root.clone());
+    let plan = app.plan.as_ref().unwrap();
+    assert!(plan.has_blocking_issues());
+    assert!(plan.changes.iter().any(
+        |change| change.path == "/usr" && change.kind == raven_overlay::ChangeKind::Conflicting
+    ));
+    let save = app
+        .actions()
+        .into_iter()
+        .find(|action| action.id == ActionId::Save)
+        .unwrap();
+    assert!(!save.enabled);
+    activate_action(&mut app, ActionId::Preview);
+    assert_eq!(app.screen, Screen::Preview);
+    press(&mut app, KeyCode::Esc);
+}
+
+#[test]
+fn quit_modal_defaults_to_no_and_requires_confirmation() {
+    let mut app = base_app();
+    press(&mut app, KeyCode::Char('q'));
+    assert_eq!(app.modal, Some(Modal::Quit { choice: YesNo::No }));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert!(!app.should_quit);
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    assert!(!app.should_quit);
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.modal, Some(Modal::Quit { choice: YesNo::Yes }));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.should_quit);
+}
+
+#[test]
+fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    let devices = vec![
+        Device::synthetic("sdc", "Generic", "MassStorageClass", 15_962_472_448, &[]),
+        Device::synthetic(
+            "sdd",
+            "Generic",
+            "SD Reader",
+            8 << 30,
+            &["/media/user/CARD"],
+        ),
+    ];
+    app.set_devices(devices, None);
+    assert_eq!(
+        app.selected_device, None,
+        "no automatically selected device"
+    );
+    assert!(
+        !app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Flash)
+            .unwrap()
+            .enabled
+    );
+
+    app.focus = MainFocus::Devices;
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_device, Some(0));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.device_highlight, 1);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_device, Some(1));
+
+    // A refresh clears the prior selection (identity/topology may have changed).
+    app.set_devices(
+        vec![
+            Device::synthetic("sdc", "Generic", "MassStorageClass", 16 << 30, &[]),
+            Device::synthetic("sdd", "Generic", "SD Reader", 8 << 30, &[]),
+        ],
+        None,
+    );
+    assert_eq!(app.selected_device, None);
+    app.focus = MainFocus::Devices;
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_device, Some(0));
+
+    activate_action(&mut app, ActionId::Flash);
+    let Some(Modal::ConfirmDevice {
+        device_index,
+        input,
+        ..
+    }) = app.modal.clone()
+    else {
+        panic!("expected confirmation modal");
+    };
+    assert_eq!(device_index, 0);
+    assert!(input.is_empty());
+    assert!(app.pending_worker.is_none());
+
+    // Wrong path stays in the modal with an inline error.
+    type_text(&mut app, "/dev/sdd");
+    press(&mut app, KeyCode::Enter);
+    let Some(Modal::ConfirmDevice { error, .. }) = app.modal.clone() else {
+        panic!("modal must remain open");
+    };
+    assert!(error.unwrap().contains("does not match the selected card"));
+    assert!(app.pending_worker.is_none());
+
+    // Escape cancels without changing anything.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    assert!(app.pending_worker.is_none());
+    assert_eq!(app.selected_device, Some(0));
+
+    // Empty Enter also cancels.
+    activate_action(&mut app, ActionId::Flash);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert!(app.pending_worker.is_none());
+    assert_eq!(app.selected_device, Some(0));
+
+    // Exact path starts the deployment with the confirmed card only.
+    activate_action(&mut app, ActionId::Flash);
+    for ch in "/dev/sdc".chars() {
+        app.on_key(key(KeyCode::Char(ch)));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert_eq!(app.screen, Screen::Progress);
+    let request = app.take_worker_request().expect("worker request");
+    assert!(request.flash);
+    assert_eq!(request.device.unwrap().path, "/dev/sdc");
+}
+
+#[test]
+fn progress_tracks_stages_cancellation_and_persistent_results() {
+    let (workspace, mut app) = ready_app(true);
+    let output = workspace
+        .fixture
+        .image
+        .parent()
+        .unwrap()
+        .join("progress.img");
+    app.output = Some(output.clone());
+    activate_action(&mut app, ActionId::Save);
+    assert_eq!(app.screen, Screen::Progress);
+    let request = app.take_worker_request().expect("worker request");
+    assert_eq!(request.output, Some(output.clone()));
+    assert!(!request.flash);
+
+    app.apply_progress(PipelineProgress {
+        stage: Stage::ApplyingOverlay,
+        done: 5,
+        total: 10,
+        message: "Applying overlay".into(),
+        bytes_per_second: 0.0,
+        eta_seconds: 0.0,
+    });
+    assert_eq!(app.progress.as_ref().unwrap().stage, Stage::ApplyingOverlay);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.progress.as_ref().unwrap().cancel_requested);
+    assert!(app.cancel_flag.as_ref().unwrap().load(Ordering::Relaxed));
+
+    // Once writing begins, cancellation is refused.
+    let (_, mut writing_app) = ready_app(true);
+    activate_action(&mut writing_app, ActionId::Save);
+    writing_app.apply_progress(PipelineProgress {
+        stage: Stage::Writing,
+        done: 100,
+        total: 1000,
+        message: "Writing".into(),
+        bytes_per_second: 1024.0,
+        eta_seconds: 1.0,
+    });
+    press(&mut writing_app, KeyCode::Esc);
+    assert!(!writing_app.progress.as_ref().unwrap().cancel_requested);
+    assert!(writing_app.notice.as_deref().unwrap().contains("not safe"));
+
+    let result = DeployResult {
+        image_path: output.clone(),
+        composed: None,
+        flashed: false,
+        image_sha256: "a".repeat(64),
+        image_size: 1024,
+        overlay_operations: 2,
+    };
+    writing_app.finish_deploy(Ok(result));
+    let Some(Modal::Result { success, title, .. }) = writing_app.modal.clone() else {
+        panic!("result modal");
+    };
+    assert!(success);
+    assert_eq!(title, "Image saved");
+    // Arbitrary keys must not dismiss completion.
+    press(&mut writing_app, KeyCode::Char('x'));
+    assert!(matches!(
+        writing_app.modal,
+        Some(Modal::Result { success: true, .. })
+    ));
+    press(&mut writing_app, KeyCode::Enter);
+    assert!(writing_app.modal.is_none());
+    assert_eq!(writing_app.screen, Screen::Main);
+    assert!(writing_app.progress.is_none());
+
+    let (_, mut failed) = ready_app(true);
+    activate_action(&mut failed, ActionId::Save);
+    failed.finish_deploy(Err("disk exploded".into()));
+    let Some(Modal::Result { success, lines, .. }) = failed.modal.clone() else {
+        panic!("failure modal");
+    };
+    assert!(!success);
+    assert!(lines.join("\n").contains("disk exploded"));
+    press(&mut failed, KeyCode::Char('x'));
+    assert!(matches!(
+        failed.modal,
+        Some(Modal::Result { success: false, .. })
+    ));
+    press(&mut failed, KeyCode::Esc);
+    assert!(failed.modal.is_none());
+    assert_eq!(failed.screen, Screen::Main);
+
+    let (_, mut cancelled) = ready_app(true);
+    activate_action(&mut cancelled, ActionId::Save);
+    cancelled.finish_deploy(Err("cancelled".into()));
+    let Some(Modal::Result { title, .. }) = cancelled.modal.clone() else {
+        panic!("cancel modal");
+    };
+    assert_eq!(title, "Cancelled");
+}
+
+#[test]
+fn selection_errors_are_visible_and_cleared_by_valid_selection() {
+    let workspace = workspace(183, false);
+    let mut app = base_app();
+    app.select_image(PathBuf::from("/no/such/image.img"));
+    assert!(app.base.is_none());
+    assert!(
+        app.base_error
+            .as_deref()
+            .unwrap()
+            .contains("/no/such/image.img")
+    );
+    app.select_image(workspace.fixture.image.clone());
+    assert!(app.base.is_some());
+    assert!(app.base_error.is_none());
+    // Overlay paths that are files or symlinks are refused with a visible notice.
+    let file = tempfile::tempdir().unwrap();
+    let path = file.path().join("not-a-dir");
+    fs::write(&path, b"x").unwrap();
+    app.add_overlay(path);
+    assert!(app.overlays.is_empty());
+    assert!(app.notice.as_deref().unwrap().contains("not a directory"));
+}
+
+#[test]
+fn help_and_diagnostics_modals_scroll_and_close() {
+    let (_, mut app) = ready_app(false);
+    press(&mut app, KeyCode::F(1));
+    assert!(matches!(app.modal, Some(Modal::Help { scroll: 0 })));
+    press(&mut app, KeyCode::Down);
+    assert!(matches!(app.modal, Some(Modal::Help { scroll: 1 })));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    press(&mut app, KeyCode::Char('v'));
+    assert!(matches!(app.modal, Some(Modal::Diagnostics { scroll: 0 })));
+    let lines = app.diagnostics_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Structural integrity"))
+    );
+    assert!(lines.iter().any(|line| line.contains("Overlay")));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn output_location_can_be_edited_or_cleared() {
+    let (workspace, mut app) = ready_app(false);
+    activate_action(&mut app, ActionId::EditOutput);
+    assert!(matches!(app.modal, Some(Modal::InputText { .. })));
+    press_ctrl(&mut app, KeyCode::Char('u'));
+    type_text(
+        &mut app,
+        &workspace
+            .fixture
+            .image
+            .parent()
+            .unwrap()
+            .join("edited.img")
+            .to_string_lossy(),
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(app.output.as_ref().unwrap().ends_with("edited.img"));
+    activate_action(&mut app, ActionId::EditOutput);
+    press_ctrl(&mut app, KeyCode::Char('u'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.output.is_none());
+    assert!(
+        !app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Save)
+            .unwrap()
+            .enabled
+    );
+}

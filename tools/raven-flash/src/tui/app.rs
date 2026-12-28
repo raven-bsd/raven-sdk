@@ -1,0 +1,1626 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
+
+//! Terminal-independent TUI state machine.
+//!
+//! Every navigation, selection, confirmation and progress transition is
+//! testable without a real terminal. Destructive decisions are delegated to
+//! `raven-flash-core`; this module only collects explicit user intent.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use raven_flash_core::{
+    DeployRequest, DeployResult, Device, PipelineProgress, Stage, confirm_destination,
+};
+use raven_image::{ImageInfo, OpenedImage, open_image};
+use raven_overlay::{Plan, plan_image};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::theme::DashboardTheme;
+
+/// Which top-level screen is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// Main dashboard.
+    Main,
+    /// Filesystem browser for an image or overlay directory.
+    Browser,
+    /// Filesystem change preview.
+    Preview,
+    /// Composition / deployment progress.
+    Progress,
+}
+
+/// Focused main-screen section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainFocus {
+    /// Base image row.
+    Image,
+    /// Overlay list.
+    Overlays,
+    /// Output image path.
+    Output,
+    /// Eligible destination cards.
+    Devices,
+    /// Available actions.
+    Actions,
+}
+
+impl MainFocus {
+    fn next(self) -> Self {
+        match self {
+            Self::Image => Self::Overlays,
+            Self::Overlays => Self::Output,
+            Self::Output => Self::Devices,
+            Self::Devices => Self::Actions,
+            Self::Actions => Self::Image,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Image => Self::Actions,
+            Self::Overlays => Self::Image,
+            Self::Output => Self::Overlays,
+            Self::Devices => Self::Output,
+            Self::Actions => Self::Devices,
+        }
+    }
+}
+
+/// Browser selection purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserPurpose {
+    /// Choose a base image file.
+    Image,
+    /// Choose an overlay directory.
+    Overlay,
+}
+
+/// Browser row kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserKind {
+    /// Parent directory navigation.
+    Parent,
+    /// Select the opened directory itself as an overlay.
+    UseDirectory,
+    /// Directory that can be entered.
+    Directory,
+    /// Regular file (selectable for images).
+    File,
+}
+
+/// One browser row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserEntry {
+    /// Display name.
+    pub name: String,
+    /// Full path.
+    pub path: PathBuf,
+    /// Entry kind.
+    pub kind: BrowserKind,
+    /// Size in bytes for files.
+    pub size: u64,
+}
+
+/// Interactive filesystem browser state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Browser {
+    /// What is being selected.
+    pub purpose: BrowserPurpose,
+    /// Directory currently displayed.
+    pub current_dir: PathBuf,
+    /// Current directory entries.
+    pub entries: Vec<BrowserEntry>,
+    /// Highlighted row.
+    pub selected: usize,
+    /// Direct path entry, when active.
+    pub path_input: Option<String>,
+    /// Inline browser error.
+    pub error: Option<String>,
+}
+
+/// Actions available on the main screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionId {
+    /// Choose base image.
+    ChooseImage,
+    /// Add overlay directory.
+    AddOverlay,
+    /// Remove selected overlay.
+    RemoveOverlay,
+    /// Move selected overlay up.
+    MoveOverlayUp,
+    /// Move selected overlay down.
+    MoveOverlayDown,
+    /// Open change preview.
+    Preview,
+    /// Edit output image location.
+    EditOutput,
+    /// Refresh eligible devices.
+    RefreshDevices,
+    /// Save customised image.
+    Save,
+    /// Flash to selected card.
+    Flash,
+    /// Quit with confirmation.
+    Quit,
+}
+
+/// One actionable main-screen entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionItem {
+    /// Stable action id.
+    pub id: ActionId,
+    /// Display label.
+    pub label: String,
+    /// Whether action can currently run.
+    pub enabled: bool,
+    /// Explanation shown when disabled or selected.
+    pub hint: String,
+}
+
+/// Yes/No selection used by modal dialogs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YesNo {
+    /// Confirm.
+    Yes,
+    /// Cancel.
+    No,
+}
+
+/// Modal overlay state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Modal {
+    /// Help panel.
+    Help {
+        /// Scroll offset.
+        scroll: usize,
+    },
+    /// Diagnostics panel.
+    Diagnostics {
+        /// Scroll offset.
+        scroll: usize,
+    },
+    /// Quit confirmation with Yes/No buttons, matching rtop.
+    Quit {
+        /// Selected button (defaults to No).
+        choice: YesNo,
+    },
+    /// Text input (output path).
+    InputText {
+        /// Current input buffer.
+        value: String,
+    },
+    /// Exact device-path confirmation.
+    ConfirmDevice {
+        /// Device index in the eligible list.
+        device_index: usize,
+        /// Typed input.
+        input: String,
+        /// Inline validation error.
+        error: Option<String>,
+    },
+    /// Persistent error or completion result until dismissed.
+    Result {
+        /// True for success.
+        success: bool,
+        /// Headline.
+        title: String,
+        /// Detail lines.
+        lines: Vec<String>,
+    },
+}
+
+/// Progress screen state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressState {
+    /// Request being executed.
+    pub request: DeployRequest,
+    /// Latest stage.
+    pub stage: Stage,
+    /// Bytes/items done.
+    pub done: u64,
+    /// Total bytes/items.
+    pub total: u64,
+    /// Latest detail line.
+    pub message: String,
+    /// Transfer speed.
+    pub bytes_per_second: f64,
+    /// Transfer ETA.
+    pub eta_seconds: f64,
+    /// Cancellation requested (only honoured before writing).
+    pub cancel_requested: bool,
+    /// Last observed transfer progress for footer.
+    pub cancelled: bool,
+}
+
+/// Terminal-independent application state.
+pub struct App {
+    /// Current screen.
+    pub screen: Screen,
+    /// ASCII glyph mode.
+    pub ascii: bool,
+    /// Active palette.
+    pub theme: DashboardTheme,
+    /// Loaded base image.
+    pub base: Option<OpenedImage>,
+    /// Last base image error (persistent until next selection).
+    pub base_error: Option<String>,
+    /// Ordered overlay directories.
+    pub overlays: Vec<PathBuf>,
+    /// Selected overlay index.
+    pub selected_overlay: usize,
+    /// Output image path (None means flash-only temporary composition).
+    pub output: Option<PathBuf>,
+    /// Latest overlay plan.
+    pub plan: Option<Plan>,
+    /// Last plan error.
+    pub plan_error: Option<String>,
+    /// Eligible devices from the last discovery.
+    pub devices: Vec<Device>,
+    /// Highlighted device index (not destructive).
+    pub device_highlight: usize,
+    /// Explicitly selected device index (set by Enter on a card).
+    pub selected_device: Option<usize>,
+    /// Device discovery note/error.
+    pub devices_note: Option<String>,
+    /// Main focus section.
+    pub focus: MainFocus,
+    /// Highlighted action index.
+    pub action_index: usize,
+    /// Transient notice line.
+    pub notice: Option<String>,
+    /// Active browser.
+    pub browser: Option<Browser>,
+    /// Preview scroll offset.
+    pub preview_selected: usize,
+    /// Preview scroll offset.
+    pub preview_scroll: usize,
+    /// Active modal.
+    pub modal: Option<Modal>,
+    /// Progress state when deploying.
+    pub progress: Option<ProgressState>,
+    /// Quit requested after confirmation.
+    pub should_quit: bool,
+    /// Pending worker request for the terminal controller.
+    pending_worker: Option<DeployRequest>,
+    /// Cancellation flag shared with the worker.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Pending device discovery minimum size.
+    pending_discovery: Option<u64>,
+    /// Last completed result lines (for diagnostics/history).
+    pub last_result: Option<String>,
+}
+
+fn default_output_for(image: &Path) -> Option<PathBuf> {
+    let stem = image.file_stem()?.to_str()?;
+    let name = format!("{stem}-custom.img");
+    Some(match image.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    })
+}
+
+fn is_regular_or_symlink_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+impl App {
+    /// Create an empty app state.
+    pub fn new(ascii: bool, theme: DashboardTheme) -> Self {
+        Self {
+            screen: Screen::Main,
+            ascii,
+            theme,
+            base: None,
+            base_error: None,
+            overlays: Vec::new(),
+            selected_overlay: 0,
+            output: None,
+            plan: None,
+            plan_error: None,
+            devices: Vec::new(),
+            device_highlight: 0,
+            selected_device: None,
+            devices_note: None,
+            focus: MainFocus::Actions,
+            action_index: 0,
+            notice: None,
+            browser: None,
+            preview_selected: 0,
+            preview_scroll: 0,
+            modal: None,
+            progress: None,
+            should_quit: false,
+            pending_worker: None,
+            cancel_flag: None,
+            pending_discovery: Some(0),
+            last_result: None,
+        }
+    }
+
+    /// Create an app with initial image and overlays from the command line.
+    pub fn with_selections(
+        ascii: bool,
+        theme: DashboardTheme,
+        image: Option<PathBuf>,
+        overlays: Vec<PathBuf>,
+    ) -> Self {
+        let mut app = Self::new(ascii, theme);
+        if let Some(image) = image {
+            app.select_image(image);
+        }
+        for overlay in overlays {
+            app.add_overlay(overlay);
+        }
+        app.focus = MainFocus::Actions;
+        app.action_index = 0;
+        app
+    }
+
+    /// Base image info when loaded.
+    pub fn image_info(&self) -> Option<&ImageInfo> {
+        self.base.as_ref().map(|opened| &opened.info)
+    }
+
+    /// Current browser, if active.
+    #[cfg(test)]
+    pub fn browser_state(&self) -> Option<&Browser> {
+        self.browser.as_ref()
+    }
+
+    /// Take a pending worker deployment request.
+    pub fn take_worker_request(&mut self) -> Option<DeployRequest> {
+        self.pending_worker.take()
+    }
+
+    /// Take a pending device discovery minimum size.
+    pub fn take_discovery_request(&mut self) -> Option<u64> {
+        self.pending_discovery.take()
+    }
+
+    /// Request device rediscovery.
+    pub fn request_refresh(&mut self) {
+        self.pending_discovery = Some(self.image_info().map_or(0, |info| info.size));
+    }
+
+    /// Install discovered devices, clearing any prior selection.
+    pub fn set_devices(&mut self, devices: Vec<Device>, note: Option<String>) {
+        self.devices = devices;
+        self.selected_device = None;
+        self.device_highlight = 0;
+        self.devices_note = note;
+    }
+
+    /// Select and inspect a base image.
+    pub fn select_image(&mut self, path: PathBuf) {
+        match open_image(&path) {
+            Ok(opened) => {
+                let size = opened.info.size;
+                self.base = Some(opened);
+                self.base_error = None;
+                self.output = default_output_for(&path);
+                self.selected_device = None;
+                self.pending_discovery = Some(size);
+                self.notice = Some(format!("Selected base image {}", path.display()));
+                self.recompute_plan();
+            }
+            Err(error) => {
+                self.base = None;
+                self.base_error = Some(format!("{}: {error}", path.display()));
+                self.recompute_plan();
+            }
+        }
+    }
+
+    /// Add an ordered overlay directory.
+    pub fn add_overlay(&mut self, path: PathBuf) {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                self.notice = Some(format!(
+                    "Overlay directory may not be a symlink: {}",
+                    path.display()
+                ));
+                return;
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                self.notice = Some(format!(
+                    "Overlay path is not a directory: {}",
+                    path.display()
+                ));
+                return;
+            }
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Cannot open overlay directory {}: {error}",
+                    path.display()
+                ));
+                return;
+            }
+        }
+        self.overlays.push(path);
+        self.selected_overlay = self.overlays.len().saturating_sub(1);
+        self.recompute_plan();
+    }
+
+    /// Remove the selected overlay (does not affect the host directory).
+    pub fn remove_overlay(&mut self, index: usize) {
+        if index < self.overlays.len() {
+            self.overlays.remove(index);
+            self.selected_overlay = self
+                .selected_overlay
+                .min(self.overlays.len().saturating_sub(1));
+            self.recompute_plan();
+        }
+    }
+
+    /// Move an overlay up or down in deterministic priority order.
+    pub fn move_overlay(&mut self, index: usize, up: bool) {
+        let target = if up {
+            index.checked_sub(1)
+        } else if index + 1 < self.overlays.len() {
+            Some(index + 1)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            self.overlays.swap(index, target);
+            self.selected_overlay = target;
+            self.recompute_plan();
+        }
+    }
+
+    fn recompute_plan(&mut self) {
+        self.plan = None;
+        self.plan_error = None;
+        if self.overlays.is_empty() {
+            return;
+        }
+        let Some(base) = &self.base else {
+            self.plan_error = Some("select a base image first".into());
+            return;
+        };
+        match plan_image(base, &self.overlays) {
+            Ok(plan) => self.plan = Some(plan),
+            Err(error) => self.plan_error = Some(error.to_string()),
+        }
+    }
+
+    /// Open the filesystem browser for an image or overlay directory.
+    pub fn open_browser(&mut self, purpose: BrowserPurpose) {
+        let current_dir = match purpose {
+            BrowserPurpose::Image => self
+                .image_info()
+                .and_then(|info| info.path.parent().map(Path::to_path_buf))
+                .filter(|path| path.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/")),
+            BrowserPurpose::Overlay => self
+                .image_info()
+                .and_then(|info| info.path.parent().map(Path::to_path_buf))
+                .filter(|path| path.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/")),
+        };
+        let mut browser = Browser {
+            purpose,
+            current_dir,
+            entries: Vec::new(),
+            selected: 0,
+            path_input: None,
+            error: None,
+        };
+        refresh_browser_entries(&mut browser);
+        self.browser = Some(browser);
+        self.screen = Screen::Browser;
+    }
+
+    fn close_browser(&mut self) {
+        self.browser = None;
+        self.screen = Screen::Main;
+    }
+
+    fn browser_navigate_parent(&mut self) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        if let Some(parent) = browser.current_dir.parent() {
+            browser.current_dir = parent.to_path_buf();
+            browser.selected = 0;
+            browser.error = None;
+            refresh_browser_entries(browser);
+        }
+    }
+
+    fn browser_enter_selected(&mut self) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        let Some(entry) = browser.entries.get(browser.selected).cloned() else {
+            return;
+        };
+        match entry.kind {
+            BrowserKind::Parent => {
+                if let Some(parent) = browser.current_dir.parent() {
+                    browser.current_dir = parent.to_path_buf();
+                    browser.selected = 0;
+                    browser.error = None;
+                    refresh_browser_entries(browser);
+                }
+            }
+            BrowserKind::UseDirectory => {
+                browser.error = None;
+                let path = browser.current_dir.clone();
+                self.close_browser();
+                self.add_overlay(path);
+            }
+            BrowserKind::Directory => {
+                browser.current_dir = entry.path;
+                browser.selected = 0;
+                browser.error = None;
+                refresh_browser_entries(browser);
+            }
+            BrowserKind::File => match browser.purpose {
+                BrowserPurpose::Image => {
+                    let path = entry.path;
+                    self.close_browser();
+                    self.base_error = None;
+                    self.select_image(path);
+                }
+                BrowserPurpose::Overlay => {
+                    browser.error = Some("select a directory, not a file".into());
+                }
+            },
+        }
+    }
+
+    fn browser_apply_path_input(&mut self) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        let Some(raw) = browser.path_input.clone() else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            browser.error = Some("enter a path".into());
+            return;
+        }
+        let candidate = PathBuf::from(trimmed);
+        let path = if candidate.is_absolute() {
+            candidate
+        } else {
+            browser.current_dir.join(candidate)
+        };
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                browser.error = Some(format!("cannot access {}: {error}", path.display()));
+                return;
+            }
+        };
+        let purpose = browser.purpose;
+        match purpose {
+            BrowserPurpose::Image => {
+                if metadata.is_dir() {
+                    browser.current_dir = path;
+                    browser.selected = 0;
+                    browser.path_input = None;
+                    browser.error = None;
+                    refresh_browser_entries(browser);
+                } else if is_regular_or_symlink_file(&path) {
+                    self.close_browser();
+                    self.base_error = None;
+                    self.select_image(path);
+                } else {
+                    browser.error = Some("path is not a regular image file".into());
+                }
+            }
+            BrowserPurpose::Overlay => {
+                if metadata.file_type().is_symlink() {
+                    browser.error = Some("overlay directory may not be a symlink".into());
+                } else if metadata.is_dir() {
+                    self.close_browser();
+                    self.add_overlay(path);
+                } else {
+                    browser.error = Some("path is not a directory".into());
+                }
+            }
+        }
+    }
+
+    /// Currently available main-screen actions.
+    pub fn actions(&self) -> Vec<ActionItem> {
+        let image = self.base.is_some();
+        let overlays = !self.overlays.is_empty();
+        let plan_ready = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !plan.has_blocking_issues() && plan.space.sufficient);
+        let selected_device = self
+            .selected_device
+            .and_then(|index| self.devices.get(index));
+        let device_fits = selected_device.is_some_and(|device| {
+            self.image_info()
+                .is_none_or(|info| device.capacity >= info.size)
+        });
+        let base_deployable = self
+            .image_info()
+            .is_some_and(|info| info.verification.deployable());
+        let flash_reason = if !image {
+            "select a base image first".to_owned()
+        } else if selected_device.is_none() {
+            "select a destination card first (focus Devices and press Enter)".into()
+        } else if !device_fits {
+            "selected card is too small for this image".into()
+        } else if overlays && !plan_ready {
+            "overlay plan has conflicts, invalid entries or insufficient space".into()
+        } else if !overlays && !base_deployable {
+            self.image_info()
+                .and_then(|info| info.verification.deployment_blocker())
+                .map(|reason| format!("base image cannot be flashed: {reason}"))
+                .unwrap_or_else(|| "base image is not deployable".into())
+        } else {
+            "review and type the exact device path to confirm".into()
+        };
+        let save_reason = if !image {
+            "select a base image first".to_owned()
+        } else if !overlays {
+            "add an overlay directory first".into()
+        } else if !plan_ready {
+            "overlay plan has conflicts, invalid entries or insufficient space".into()
+        } else if self.output.is_none() {
+            "set an output image location first".into()
+        } else {
+            "compose, verify and atomically publish a customised image".into()
+        };
+        let save_enabled = image && overlays && plan_ready && self.output.is_some();
+        let flash_enabled = image
+            && selected_device.is_some()
+            && device_fits
+            && ((overlays && plan_ready) || (!overlays && base_deployable));
+        let preview_reason = if !image {
+            "select a base image first".into()
+        } else if !overlays {
+            "add an overlay directory first".into()
+        } else if self.plan.is_none() {
+            self.plan_error
+                .clone()
+                .unwrap_or_else(|| "no plan available".into())
+        } else {
+            "browse added, replaced, unchanged, conflicting and invalid entries".into()
+        };
+        vec![
+            ActionItem {
+                id: ActionId::ChooseImage,
+                label: "Choose base image...".into(),
+                enabled: true,
+                hint: "browse directories and select a RavenBSD image".into(),
+            },
+            ActionItem {
+                id: ActionId::AddOverlay,
+                label: "Add overlay directory...".into(),
+                enabled: true,
+                hint: "browse directories and append an ordered overlay".into(),
+            },
+            ActionItem {
+                id: ActionId::RemoveOverlay,
+                label: "Remove selected overlay".into(),
+                enabled: overlays,
+                hint: if overlays {
+                    "remove the highlighted overlay from the list".into()
+                } else {
+                    "no overlays selected".into()
+                },
+            },
+            ActionItem {
+                id: ActionId::MoveOverlayUp,
+                label: "Move overlay up".into(),
+                enabled: self.selected_overlay > 0 && overlays,
+                hint: "earlier overlays have lower priority".into(),
+            },
+            ActionItem {
+                id: ActionId::MoveOverlayDown,
+                label: "Move overlay down".into(),
+                enabled: overlays && self.selected_overlay + 1 < self.overlays.len(),
+                hint: "later overlays override earlier entries deterministically".into(),
+            },
+            ActionItem {
+                id: ActionId::Preview,
+                label: "Preview filesystem changes".into(),
+                enabled: image && overlays && self.plan.is_some(),
+                hint: preview_reason,
+            },
+            ActionItem {
+                id: ActionId::EditOutput,
+                label: "Edit output image location".into(),
+                enabled: true,
+                hint: "empty path means flash-only composition for overlays".into(),
+            },
+            ActionItem {
+                id: ActionId::RefreshDevices,
+                label: "Refresh eligible devices".into(),
+                enabled: true,
+                hint: "re-enumerate eligible removable SD cards".into(),
+            },
+            ActionItem {
+                id: ActionId::Save,
+                label: "Save customised image".into(),
+                enabled: save_enabled,
+                hint: save_reason,
+            },
+            ActionItem {
+                id: ActionId::Flash,
+                label: selected_device
+                    .map(|device| format!("Flash to {}", device.path))
+                    .unwrap_or_else(|| "Flash to selected SD card".into()),
+                enabled: flash_enabled,
+                hint: flash_reason,
+            },
+            ActionItem {
+                id: ActionId::Quit,
+                label: "Quit".into(),
+                enabled: true,
+                hint: "quit when no write is in progress".into(),
+            },
+        ]
+    }
+
+    fn select_action(&mut self, index: usize) {
+        let actions = self.actions();
+        let Some(action) = actions.get(index).cloned() else {
+            return;
+        };
+        if !action.enabled {
+            self.notice = Some(action.hint);
+            return;
+        }
+        match action.id {
+            ActionId::ChooseImage => self.open_browser(BrowserPurpose::Image),
+            ActionId::AddOverlay => self.open_browser(BrowserPurpose::Overlay),
+            ActionId::RemoveOverlay => {
+                let index = self.selected_overlay;
+                self.remove_overlay(index);
+                self.notice = Some("Removed overlay".into());
+            }
+            ActionId::MoveOverlayUp => {
+                let index = self.selected_overlay;
+                self.move_overlay(index, true);
+            }
+            ActionId::MoveOverlayDown => {
+                let index = self.selected_overlay;
+                self.move_overlay(index, false);
+            }
+            ActionId::Preview => {
+                if self.plan.is_some() {
+                    self.preview_selected = 0;
+                    self.preview_scroll = 0;
+                    self.screen = Screen::Preview;
+                    self.notice = None;
+                }
+            }
+            ActionId::EditOutput => {
+                self.modal = Some(Modal::InputText {
+                    value: self
+                        .output
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                });
+            }
+            ActionId::RefreshDevices => {
+                self.request_refresh();
+                self.notice = Some("Refreshing eligible devices...".into());
+            }
+            ActionId::Save => self.begin_save(),
+            ActionId::Flash => self.begin_device_confirmation(),
+            ActionId::Quit => {
+                self.modal = Some(Modal::Quit { choice: YesNo::No });
+            }
+        }
+    }
+
+    fn begin_save(&mut self) {
+        let (Some(image), Some(output)) = (
+            self.image_info().map(|info| info.path.clone()),
+            self.output.clone(),
+        ) else {
+            self.notice = Some("select a base image and overlay first".into());
+            return;
+        };
+        let request = DeployRequest {
+            image,
+            overlays: self.overlays.clone(),
+            output: Some(output),
+            flash: false,
+            device: None,
+        };
+        self.begin_deploy(request);
+    }
+
+    fn begin_device_confirmation(&mut self) {
+        let Some(index) = self.selected_device else {
+            self.notice = Some("select a destination card first".into());
+            return;
+        };
+        if self.devices.get(index).is_none() {
+            self.selected_device = None;
+            return;
+        }
+        self.modal = Some(Modal::ConfirmDevice {
+            device_index: index,
+            input: String::new(),
+            error: None,
+        });
+    }
+
+    fn set_confirm_error(&mut self, message: String) {
+        if let Some(Modal::ConfirmDevice {
+            device_index,
+            input,
+            error,
+        }) = self.modal.as_mut()
+        {
+            *error = Some(message);
+            let _ = (device_index, input);
+        }
+    }
+
+    fn confirm_device(&mut self) {
+        let Some(Modal::ConfirmDevice {
+            device_index,
+            input,
+            ..
+        }) = self.modal.as_ref()
+        else {
+            return;
+        };
+        let device_index = *device_index;
+        let input = input.clone();
+        if input.is_empty() {
+            // Plain Enter cancels without changing anything.
+            self.modal = None;
+            self.notice = Some("Cancelled; nothing was written.".into());
+            return;
+        }
+        let Some(expected) = self.devices.get(device_index).cloned() else {
+            self.set_confirm_error("selected card disappeared".into());
+            return;
+        };
+        let typed = format!("{input}\n");
+        match confirm_destination(&typed, &self.devices) {
+            Ok(Some(device)) if device.path == expected.path => {
+                let image = self.image_info().map(|info| info.path.clone());
+                let Some(image) = image else {
+                    self.set_confirm_error("no base image selected".into());
+                    return;
+                };
+                let request = DeployRequest {
+                    image,
+                    overlays: self.overlays.clone(),
+                    output: if self.overlays.is_empty() {
+                        None
+                    } else {
+                        self.output.clone()
+                    },
+                    flash: true,
+                    device: Some(expected),
+                };
+                self.modal = None;
+                self.begin_deploy(request);
+            }
+            Ok(Some(_)) => {
+                self.set_confirm_error("path does not match the selected card".into());
+            }
+            Ok(None) => {
+                self.modal = None;
+                self.notice = Some("Cancelled; nothing was written.".into());
+            }
+            Err(reason) => {
+                self.set_confirm_error(reason.to_string());
+            }
+        }
+    }
+
+    fn begin_deploy(&mut self, request: DeployRequest) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel);
+        self.progress = Some(ProgressState {
+            request: request.clone(),
+            stage: Stage::PreparingImage,
+            done: 0,
+            total: 0,
+            message: "Preparing image".into(),
+            bytes_per_second: 0.0,
+            eta_seconds: 0.0,
+            cancel_requested: false,
+            cancelled: false,
+        });
+        self.pending_worker = Some(request);
+        self.modal = None;
+        self.screen = Screen::Progress;
+    }
+
+    /// Apply one progress sample from the worker.
+    pub fn apply_progress(&mut self, sample: PipelineProgress) {
+        if let Some(progress) = self.progress.as_mut() {
+            progress.stage = sample.stage;
+            progress.done = sample.done;
+            progress.total = sample.total;
+            progress.message = sample.message;
+            progress.bytes_per_second = sample.bytes_per_second;
+            progress.eta_seconds = sample.eta_seconds;
+        }
+    }
+
+    /// Complete or fail the active deployment; keeps result visible until dismissed.
+    pub fn finish_deploy(&mut self, result: Result<DeployResult, String>) {
+        let Some(progress) = self.progress.as_ref() else {
+            return;
+        };
+        let request = progress.request.clone();
+        match result {
+            Ok(result) => {
+                let mut lines = Vec::new();
+                lines.push(format!("Image: {}", result.image_path.display()));
+                lines.push(format!("SHA-256: {}", result.image_sha256));
+                lines.push(format!(
+                    "Size: {} bytes ({})",
+                    result.image_size,
+                    raven_image::human_bytes(result.image_size)
+                ));
+                if let Some(composed) = &result.composed {
+                    lines.push(format!(
+                        "Customised image saved: {}",
+                        composed.output.display()
+                    ));
+                    lines.push(format!("Overlay operations: {}", result.overlay_operations));
+                }
+                if result.flashed {
+                    lines.push(format!(
+                        "Destination: {}",
+                        request
+                            .device
+                            .as_ref()
+                            .map(|device| device.path.as_str())
+                            .unwrap_or("device")
+                    ));
+                    lines.push(
+                        "All writes flushed and every written byte verified by read-back.".into(),
+                    );
+                }
+                lines.push("Remove the card safely before booting.".into());
+                self.last_result = Some(lines.join("\n"));
+                self.modal = Some(Modal::Result {
+                    success: true,
+                    title: if result.flashed {
+                        "Deployment complete".into()
+                    } else {
+                        "Image saved".into()
+                    },
+                    lines,
+                });
+            }
+            Err(error) => {
+                let lines = vec![
+                    error.clone(),
+                    String::new(),
+                    if request.flash {
+                        "If a write started, treat the card as incomplete. Do not boot it."
+                            .to_owned()
+                    } else {
+                        "No incomplete output is published as successful.".to_owned()
+                    },
+                ];
+                self.last_result = Some(lines.join("\n"));
+                self.modal = Some(Modal::Result {
+                    success: false,
+                    title: if error.contains("cancelled") {
+                        "Cancelled".into()
+                    } else {
+                        "Deployment failed".into()
+                    },
+                    lines,
+                });
+            }
+        }
+        if let Some(progress) = self.progress.as_mut() {
+            progress.cancel_requested = false;
+        }
+    }
+
+    fn dismiss_result(&mut self) {
+        self.modal = None;
+        self.progress = None;
+        self.cancel_flag = None;
+        self.screen = Screen::Main;
+    }
+
+    /// Request cancellation before any destructive write starts.
+    pub fn request_cancel(&mut self) {
+        let Some(progress) = self.progress.as_mut() else {
+            return;
+        };
+        let safe = matches!(
+            progress.stage,
+            Stage::PreparingImage
+                | Stage::ApplyingOverlay
+                | Stage::VerifyingImage
+                | Stage::Unmounting
+                | Stage::Revalidating
+        );
+        if safe {
+            progress.cancel_requested = true;
+            if let Some(flag) = &self.cancel_flag {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.notice = Some("Cancellation requested".into());
+        } else {
+            self.notice =
+                Some("Write or verification in progress; cancellation is not safe".into());
+        }
+    }
+
+    /// Build diagnostics lines for the `v` modal.
+    pub fn diagnostics_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match &self.base {
+            Some(opened) => {
+                lines.extend(crate::cli::inspection_lines(opened, true));
+            }
+            None => lines.push("No base image selected.".into()),
+        }
+        if let Some(error) = &self.base_error {
+            lines.push(format!("Base image error: {error}"));
+        }
+        if !self.overlays.is_empty() {
+            lines.push(String::new());
+            lines.push("Overlays (priority order):".into());
+            for (index, overlay) in self.overlays.iter().enumerate() {
+                lines.push(format!("  {}. {}", index + 1, overlay.display()));
+            }
+        }
+        if let Some(plan) = &self.plan {
+            lines.push(String::new());
+            lines.extend(crate::cli::preview_lines(plan, true));
+        }
+        if let Some(error) = &self.plan_error {
+            lines.push(format!("Plan error: {error}"));
+        }
+        if !self.devices.is_empty() {
+            lines.push(String::new());
+            lines.push("Eligible devices:".into());
+            for device in &self.devices {
+                lines.push(device.summary());
+                lines.extend(device.detail_lines());
+            }
+        }
+        if let Some(result) = &self.last_result {
+            lines.push(String::new());
+            lines.push("Last operation:".into());
+            lines.extend(result.lines().map(str::to_owned));
+        }
+        lines
+    }
+
+    /// Handle a key event and mutate state.
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
+            self.handle_interrupt();
+            return;
+        }
+        if key.code == KeyCode::F(1) {
+            if matches!(self.modal, Some(Modal::Help { .. })) {
+                self.modal = None;
+            } else if !matches!(self.modal, Some(Modal::Result { .. })) {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            return;
+        }
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+        } else {
+            match self.screen {
+                Screen::Main => self.handle_main_key(key),
+                Screen::Browser => self.handle_browser_key(key),
+                Screen::Preview => self.handle_preview_key(key),
+                Screen::Progress => self.handle_progress_key(key),
+            }
+        }
+    }
+
+    fn handle_interrupt(&mut self) {
+        match self.screen {
+            Screen::Progress if self.modal.is_none() => self.request_cancel(),
+            _ => {
+                if self.modal.is_none() {
+                    self.modal = Some(Modal::Quit { choice: YesNo::No });
+                }
+            }
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let modal = self.modal.take();
+        match modal {
+            Some(Modal::Help { mut scroll }) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(10);
+                    self.modal = Some(Modal::Help { scroll });
+                }
+                _ => self.modal = Some(Modal::Help { scroll }),
+            },
+            Some(Modal::Diagnostics { mut scroll }) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('v') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Diagnostics { scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Some(Modal::Diagnostics { scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    self.modal = Some(Modal::Diagnostics { scroll });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(10);
+                    self.modal = Some(Modal::Diagnostics { scroll });
+                }
+                _ => self.modal = Some(Modal::Diagnostics { scroll }),
+            },
+            Some(Modal::Quit { mut choice }) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    choice = if choice == YesNo::Yes {
+                        YesNo::No
+                    } else {
+                        YesNo::Yes
+                    };
+                    self.modal = Some(Modal::Quit { choice });
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.should_quit = true;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {}
+                KeyCode::Enter => {
+                    if choice == YesNo::Yes {
+                        self.should_quit = true;
+                    }
+                }
+                _ => self.modal = Some(Modal::Quit { choice }),
+            },
+            Some(Modal::InputText { mut value }) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        self.output = None;
+                        self.notice = Some("Output path cleared (flash-only for overlays)".into());
+                    } else {
+                        self.output = Some(PathBuf::from(trimmed));
+                        self.notice = Some(format!("Output set to {trimmed}"));
+                    }
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    self.modal = Some(Modal::InputText { value });
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    value.clear();
+                    self.modal = Some(Modal::InputText { value });
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    value.push(ch);
+                    self.modal = Some(Modal::InputText { value });
+                }
+                _ => self.modal = Some(Modal::InputText { value }),
+            },
+            Some(Modal::ConfirmDevice {
+                device_index,
+                mut input,
+                error,
+            }) => match key.code {
+                KeyCode::Esc => {
+                    self.notice = Some("Cancelled; nothing was written.".into());
+                }
+                KeyCode::Enter => {
+                    self.modal = Some(Modal::ConfirmDevice {
+                        device_index,
+                        input,
+                        error: None,
+                    });
+                    self.confirm_device();
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.modal = Some(Modal::ConfirmDevice {
+                        device_index,
+                        input,
+                        error: None,
+                    });
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    input.push(ch);
+                    self.modal = Some(Modal::ConfirmDevice {
+                        device_index,
+                        input,
+                        error: None,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::ConfirmDevice {
+                        device_index,
+                        input,
+                        error,
+                    });
+                }
+            },
+            Some(Modal::Result {
+                success,
+                title,
+                lines,
+            }) => match key.code {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => self.dismiss_result(),
+                _ => {
+                    // Keep the result visible until explicitly dismissed.
+                    self.modal = Some(Modal::Result {
+                        success,
+                        title,
+                        lines,
+                    });
+                }
+            },
+            None => {}
+        }
+    }
+
+    fn handle_main_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') => {
+                self.modal = Some(Modal::Quit { choice: YesNo::No });
+            }
+            KeyCode::Char('v') => {
+                self.modal = Some(Modal::Diagnostics { scroll: 0 });
+            }
+            KeyCode::Char('r') => {
+                self.request_refresh();
+                self.notice = Some("Refreshing eligible devices...".into());
+            }
+            KeyCode::Tab => {
+                self.focus = self.focus.next();
+                self.notice = None;
+            }
+            KeyCode::BackTab => {
+                self.focus = self.focus.previous();
+                self.notice = None;
+            }
+            KeyCode::Esc => {
+                self.notice = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_main(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_main(1),
+            KeyCode::Home => self.move_main_edge(true),
+            KeyCode::End => self.move_main_edge(false),
+            KeyCode::Enter => self.activate_main(),
+            _ => {}
+        }
+    }
+
+    fn move_main(&mut self, delta: isize) {
+        match self.focus {
+            MainFocus::Image | MainFocus::Output => {}
+            MainFocus::Overlays => {
+                if self.overlays.is_empty() {
+                    return;
+                }
+                let len = self.overlays.len() as isize;
+                self.selected_overlay =
+                    ((self.selected_overlay as isize + delta).rem_euclid(len)) as usize;
+            }
+            MainFocus::Devices => {
+                if self.devices.is_empty() {
+                    return;
+                }
+                let len = self.devices.len() as isize;
+                self.device_highlight =
+                    ((self.device_highlight as isize + delta).rem_euclid(len)) as usize;
+            }
+            MainFocus::Actions => {
+                let len = self.actions().len() as isize;
+                if len > 0 {
+                    self.action_index =
+                        ((self.action_index as isize + delta).rem_euclid(len)) as usize;
+                }
+            }
+        }
+    }
+
+    fn move_main_edge(&mut self, start: bool) {
+        match self.focus {
+            MainFocus::Overlays if !self.overlays.is_empty() => {
+                self.selected_overlay = if start { 0 } else { self.overlays.len() - 1 };
+            }
+            MainFocus::Devices if !self.devices.is_empty() => {
+                self.device_highlight = if start { 0 } else { self.devices.len() - 1 };
+            }
+            MainFocus::Actions => {
+                let len = self.actions().len();
+                if len > 0 {
+                    self.action_index = if start { 0 } else { len - 1 };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_main(&mut self) {
+        match self.focus {
+            MainFocus::Image => self.open_browser(BrowserPurpose::Image),
+            MainFocus::Overlays => self.open_browser(BrowserPurpose::Overlay),
+            MainFocus::Output => {
+                self.modal = Some(Modal::InputText {
+                    value: self
+                        .output
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                });
+            }
+            MainFocus::Devices => {
+                if let Some(device) = self.devices.get(self.device_highlight) {
+                    self.selected_device = Some(self.device_highlight);
+                    self.notice = Some(format!(
+                        "Selected {} ({}). Choose Flash to confirm.",
+                        device.path,
+                        device.display_name()
+                    ));
+                }
+            }
+            MainFocus::Actions => {
+                let index = self.action_index;
+                self.select_action(index);
+            }
+        }
+    }
+
+    fn handle_browser_key(&mut self, key: KeyEvent) {
+        let path_entry_active = self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.path_input.is_some());
+        if path_entry_active {
+            let Some(browser) = self.browser.as_mut() else {
+                return;
+            };
+            let input = browser.path_input.as_mut().unwrap();
+            match key.code {
+                KeyCode::Esc => {
+                    browser.path_input = None;
+                    browser.error = None;
+                }
+                KeyCode::Enter => self.browser_apply_path_input(),
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear();
+                }
+                KeyCode::Char(ch)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    input.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.close_browser(),
+            KeyCode::Char('q') => self.close_browser(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(browser) = self.browser.as_mut()
+                    && !browser.entries.is_empty()
+                {
+                    let len = browser.entries.len() as isize;
+                    browser.selected = ((browser.selected as isize - 1).rem_euclid(len)) as usize;
+                    browser.error = None;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(browser) = self.browser.as_mut()
+                    && !browser.entries.is_empty()
+                {
+                    let len = browser.entries.len() as isize;
+                    browser.selected = ((browser.selected as isize + 1).rem_euclid(len)) as usize;
+                    browser.error = None;
+                }
+            }
+            KeyCode::Home => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.selected = browser.entries.len().saturating_sub(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.selected = browser.selected.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.selected =
+                        (browser.selected + 10).min(browser.entries.len().saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => self.browser_enter_selected(),
+            KeyCode::Left | KeyCode::Backspace => self.browser_navigate_parent(),
+            KeyCode::Char('r') => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.error = None;
+                    refresh_browser_entries(browser);
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.path_input = Some(browser.current_dir.to_string_lossy().into_owned());
+                    browser.error = None;
+                }
+            }
+            KeyCode::Char('v') => {
+                self.modal = Some(Modal::Diagnostics { scroll: 0 });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_preview_key(&mut self, key: KeyEvent) {
+        let change_count = self.plan.as_ref().map_or(0, |plan| plan.changes.len());
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.screen = Screen::Main;
+            }
+            KeyCode::Char('v') => {
+                self.modal = Some(Modal::Diagnostics { scroll: 0 });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.preview_selected = self.preview_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if change_count > 0 {
+                    self.preview_selected =
+                        (self.preview_selected + 1).min(change_count.saturating_sub(1));
+                }
+            }
+            KeyCode::Home => self.preview_selected = 0,
+            KeyCode::End => self.preview_selected = change_count.saturating_sub(1),
+            KeyCode::PageUp => {
+                self.preview_selected = self.preview_selected.saturating_sub(10);
+            }
+            KeyCode::PageDown if change_count > 0 => {
+                self.preview_selected =
+                    (self.preview_selected + 10).min(change_count.saturating_sub(1));
+            }
+            KeyCode::PageDown => {}
+            _ => {}
+        }
+    }
+
+    fn handle_progress_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.request_cancel(),
+            KeyCode::Char('v') => {
+                self.modal = Some(Modal::Diagnostics { scroll: 0 });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn refresh_browser_entries(browser: &mut Browser) {
+    let mut rows = Vec::new();
+    if let Some(parent) = browser.current_dir.parent() {
+        rows.push(BrowserEntry {
+            name: "..".into(),
+            path: parent.to_path_buf(),
+            kind: BrowserKind::Parent,
+            size: 0,
+        });
+    }
+    if browser.purpose == BrowserPurpose::Overlay {
+        rows.push(BrowserEntry {
+            name: "[ Use this directory ]".into(),
+            path: browser.current_dir.clone(),
+            kind: BrowserKind::UseDirectory,
+            size: 0,
+        });
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(&browser.current_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                // Symlinks are never followed by the browser.
+                if browser.purpose == BrowserPurpose::Image && is_regular_or_symlink_file(&path) {
+                    files.push(BrowserEntry {
+                        name: format!("{name}@"),
+                        path,
+                        kind: BrowserKind::File,
+                        size: metadata.len(),
+                    });
+                }
+                continue;
+            }
+            if metadata.is_dir() {
+                dirs.push(BrowserEntry {
+                    name: format!("{name}/"),
+                    path,
+                    kind: BrowserKind::Directory,
+                    size: 0,
+                });
+            } else if metadata.is_file() {
+                files.push(BrowserEntry {
+                    name,
+                    path,
+                    kind: BrowserKind::File,
+                    size: metadata.len(),
+                });
+            }
+        }
+    } else {
+        browser.error = Some(format!(
+            "cannot read directory {}",
+            browser.current_dir.display()
+        ));
+    }
+    dirs.sort_by_key(|entry| entry.name.to_lowercase());
+    files.sort_by_key(|entry| entry.name.to_lowercase());
+    rows.extend(dirs);
+    rows.extend(files);
+    browser.entries = rows;
+    browser.selected = browser
+        .selected
+        .min(browser.entries.len().saturating_sub(1));
+}
+
+#[cfg(test)]
+#[path = "app_ut.rs"]
+mod tests;

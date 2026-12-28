@@ -1,0 +1,13 @@
+RavenBSD SDK
+Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors.
+Licensed under the BSD 3-Clause License (see LICENSE).
+
+The filesystem, partition, theme and original flasher implementations this
+workspace builds upon come from the RavenBSD repository, pinned in Cargo.lock
+to commit 6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5. Original SPDX headers and
+copyright notices are retained. UFS code derives from NetBSD FFS under its
+BSD licence (see the headers in the pinned ufs-core crate).
+
+tools/raven-flash/src/tui/theme.rs and render.rs adapt the presentation of
+RavenBSD rtop (Apache-2.0, Copyright (c) 2026, Bo Maryniuk and RavenBSD
+contributors), itself adapted from SysInspect. See LICENSES/Apache-2.0.txt.

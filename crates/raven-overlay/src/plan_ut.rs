@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-3-Clause
+use super::*;
+
+#[test]
+fn symlink_escape_detection_stays_inside_target() {
+    assert!(validate_symlink_target("/usr/lib/libfoo.so", "/usr/bin/tool").is_ok());
+    assert!(validate_symlink_target("../lib/libfoo.so", "/usr/bin/tool").is_ok());
+    assert!(validate_symlink_target("../../etc/passwd", "/usr/bin/tool").is_ok());
+    assert!(validate_symlink_target("../../../etc/passwd", "/usr/bin/tool").is_err());
+    assert!(validate_symlink_target("/../etc/passwd", "/usr/bin/tool").is_err());
+    assert!(validate_symlink_target("", "/usr/bin/tool").is_err());
+}
+
+#[test]
+fn change_markers_and_blocking_are_explicit() {
+    assert_eq!(ChangeKind::Added.marker(), '+');
+    assert_eq!(ChangeKind::Replaced.marker(), '~');
+    assert_eq!(ChangeKind::Unchanged.marker(), '=');
+    assert_eq!(ChangeKind::Conflicting.marker(), '!');
+    assert_eq!(ChangeKind::Invalid.marker(), 'x');
+    assert!(ChangeKind::Conflicting.blocks());
+    assert!(ChangeKind::Invalid.blocks());
+    assert!(!ChangeKind::Added.blocks());
+}
+
+#[test]
+fn space_rounding_and_shortage_reporting() {
+    assert_eq!(round_up(0, 512), 0);
+    assert_eq!(round_up(1, 512), 512);
+    assert_eq!(round_up(512, 512), 512);
+    assert_eq!(round_up(513, 512), 1024);
+    let space = SpaceEstimate {
+        required_bytes: 2048,
+        available_bytes: 1024,
+        capacity_bytes: 4096,
+        required_inodes: 5,
+        free_inodes: 3,
+        sufficient: false,
+    };
+    assert_eq!(space.shortage_bytes(), 1024);
+    assert_eq!(space.shortage_inodes(), 2);
+}
+
+#[test]
+fn parent_candidates_walk_to_root() {
+    assert_eq!(
+        parent_candidates("/usr/bin/raven-demo"),
+        ["/usr/bin", "/usr"]
+    );
+    assert!(parent_candidates("/top").is_empty());
+}

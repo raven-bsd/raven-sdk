@@ -1,0 +1,4 @@
+RavenBSD overlay data file
+==========================
+This data file was installed from an ordinary host directory whose relative
+paths map directly to target filesystem paths.

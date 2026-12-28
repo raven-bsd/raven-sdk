@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: BSD-3-Clause
+use super::*;
+use crate::tui::app::{ActionId, BrowserPurpose, MainFocus};
+use crate::tui::theme::DashboardTheme;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use raven_flash_core::{DeployResult, Device};
+use raven_sdk_e2e::{build_image, write_official_sidecars, write_overlay_file};
+use std::fs;
+use std::path::PathBuf;
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let mut out = String::new();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buffer.cell((x, y)) {
+                out.push_str(cell.symbol());
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn render_app(app: &App, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| render(frame, app)).unwrap();
+    buffer_text(&terminal)
+}
+
+fn app_with_plan(sidecars: bool) -> (tempfile::TempDir, tempfile::TempDir, App) {
+    let fixture = build_image(8 * 1024 * 1024, 183, |_| {});
+    if sidecars {
+        write_official_sidecars(&fixture);
+    }
+    let overlay_dir = tempfile::tempdir().unwrap();
+    let overlay = overlay_dir.path().join("overlay");
+    write_overlay_file(
+        &overlay,
+        "usr/bin/raven-demo",
+        b"#!/usr/bin/sh\necho hi\n",
+        0o755,
+    );
+    write_overlay_file(&overlay, "etc/raven-demo.conf", b"x=1\n", 0o644);
+    let mut app = App::new(false, DashboardTheme::default());
+    app.select_image(fixture.image.clone());
+    app.add_overlay(overlay);
+    // The fixture directory owns the image and must outlive the app,
+    // so leak its guard into a TempDir wrapper by keeping the path directory.
+    let keep = tempfile::tempdir().unwrap();
+    // Re-home the image into the returned directory so the fixture stays alive.
+    let image = keep.path().join("ravenbsd-test.img");
+    fs::copy(&fixture.image, &image).unwrap();
+    if sidecars {
+        let name = fixture.image.file_name().unwrap().to_str().unwrap();
+        fs::copy(
+            fixture.image.with_file_name(format!("{name}.sha256")),
+            keep.path().join("ravenbsd-test.img.sha256"),
+        )
+        .unwrap();
+        fs::copy(
+            fixture.image.with_extension("manifest.json"),
+            keep.path().join("ravenbsd-test.manifest.json"),
+        )
+        .unwrap();
+    }
+    app.select_image(image);
+    (keep, overlay_dir, app)
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[test]
+fn main_screen_uses_rtop_shell_title_rules_and_palette() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.set_devices(
+        vec![
+            Device::synthetic("sdc", "Generic", "MassStorageClass", 15_962_472_448, &[]),
+            Device::synthetic("sdd", "SD", "Reader", 8 << 30, &["/media/user/CARD"]),
+        ],
+        None,
+    );
+    let text = render_app(&app, 120, 40);
+    assert!(text.contains("Raven Flash"));
+    assert!(text.contains("Image"));
+    assert!(text.contains("Overlays"));
+    assert!(text.contains("Destinations"));
+    assert!(text.contains("Changes"));
+    assert!(text.contains("Actions"));
+    assert!(text.contains("structural valid"));
+    assert!(text.contains("Generic Mass Storage Class"));
+    assert!(text.contains("15.96 GB"));
+    assert!(text.contains("/media/user/CARD"));
+    assert!(text.contains("q quit"));
+    assert!(text.contains("Tab focus"));
+    // rtop rounded glamour shell and powerline title glyphs.
+    assert!(text.contains("╭") || text.contains("─"));
+    // Gradient slash rule from rtop.
+    assert!(text.contains("/////"));
+    // The default palette is the exact rtop indexed palette.
+    let theme = DashboardTheme::default();
+    assert_eq!(theme.surface, Color::Indexed(235));
+    assert_eq!(theme.processing[2], Color::Indexed(92));
+    assert_eq!(theme.quit_frame, [205, 99, 51, 99, 205].map(Color::Indexed));
+}
+
+#[test]
+fn quit_modal_matches_rtop_yes_no_buttons() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.on_key(key(KeyCode::Char('q')));
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| render(frame, &app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Are you sure you want to quit?"));
+    assert!(text.contains("Yes"));
+    assert!(text.contains("No"));
+    // Default choice is No, rendered with the rtop selected button background
+    // and underline modifier.
+    let mut found_no = false;
+    for y in 0..24 {
+        for x in 0..80 {
+            if let Some(cell) = buffer.cell((x, y))
+                && cell.symbol() == "N"
+                && cell.modifier.contains(Modifier::UNDERLINED)
+                && buffer
+                    .cell((x + 1, y))
+                    .is_some_and(|c| c.symbol() == "o" && c.modifier.contains(Modifier::UNDERLINED))
+            {
+                assert_eq!(cell.bg, app.theme.button_selected_bg);
+                found_no = true;
+            }
+        }
+    }
+    assert!(found_no, "No button must be styled as selected");
+    // Toggle to Yes.
+    app.on_key(key(KeyCode::Right));
+    let _ = render_app(&app, 80, 24);
+    assert_eq!(app.modal, Some(Modal::Quit { choice: YesNo::Yes }));
+}
+
+#[test]
+fn browser_preview_progress_and_modals_render_required_content() {
+    let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.set_devices(
+        vec![Device::synthetic(
+            "sdc",
+            "Generic",
+            "MassStorageClass",
+            15_962_472_448,
+            &[],
+        )],
+        None,
+    );
+    // Browser screen.
+    app.open_browser(BrowserPurpose::Overlay);
+    let text = render_app(&app, 100, 30);
+    assert!(text.contains("Browse"));
+    assert!(text.contains("Use this directory"));
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(app.screen, Screen::Main);
+
+    // Preview screen.
+    app.focus = MainFocus::Actions;
+    app.action_index = app
+        .actions()
+        .iter()
+        .position(|action| action.id == ActionId::Preview)
+        .unwrap();
+    app.on_key(key(KeyCode::Enter));
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("Changes"));
+    assert!(text.contains("+ /usr/bin/raven-demo"));
+    assert!(text.contains("+ /etc/raven-demo.conf"));
+    assert!(text.contains("Capacity"));
+    assert!(text.contains("Target ELF architecture: aarch64"));
+    assert!(text.contains("added"));
+    app.on_key(key(KeyCode::Esc));
+
+    // Device confirmation modal.
+    app.focus = MainFocus::Devices;
+    app.on_key(key(KeyCode::Enter));
+    app.focus = MainFocus::Actions;
+    app.action_index = app
+        .actions()
+        .iter()
+        .position(|action| action.id == ActionId::Flash)
+        .unwrap();
+    app.on_key(key(KeyCode::Enter));
+    let text = render_app(&app, 100, 32);
+    assert!(text.contains("Confirm destination"));
+    assert!(text.contains("/dev/sdc"));
+    assert!(text.contains("Writing will erase the selected card."));
+    assert!(text.contains("Type the exact device path, or Enter to cancel:"));
+    assert!(text.contains("Confirm"));
+    assert!(text.contains("Cancel"));
+
+    // Progress screen with checklist and meter.
+    for ch in "/dev/sdc".chars() {
+        app.on_key(key(KeyCode::Char(ch)));
+    }
+    app.on_key(key(KeyCode::Enter));
+    app.apply_progress(raven_flash_core::PipelineProgress {
+        stage: Stage::Writing,
+        done: 512,
+        total: 1024,
+        message: "Writing image".into(),
+        bytes_per_second: 2.0 * 1_048_576.0,
+        eta_seconds: 3.0,
+    });
+    let text = render_app(&app, 110, 36);
+    assert!(text.contains("Deploy"));
+    assert!(text.contains("Preparing image"));
+    assert!(text.contains("Applying overlay"));
+    assert!(text.contains("Verifying image"));
+    assert!(text.contains("Writing"));
+    assert!(text.contains("Full read-back verification"));
+    assert!(text.contains("50%"));
+    assert!(text.contains("MiB/s"));
+    assert!(text.contains("ETA"));
+    app.finish_deploy(Ok(DeployResult {
+        image_path: PathBuf::from("/tmp/out.img"),
+        composed: None,
+        flashed: true,
+        image_sha256: "b".repeat(64),
+        image_size: 1024,
+        overlay_operations: 2,
+    }));
+    let text = render_app(&app, 110, 36);
+    assert!(text.contains("Deployment complete"));
+    assert!(text.contains("All writes flushed"));
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.screen, Screen::Main);
+
+    // Help and diagnostics use the same gradient modal style.
+    app.on_key(key(KeyCode::F(1)));
+    let text = render_app(&app, 100, 32);
+    assert!(text.contains("Help"));
+    assert!(text.contains("Tab / Shift-Tab"));
+    assert!(text.contains("Close"));
+    app.on_key(key(KeyCode::Esc));
+    app.on_key(key(KeyCode::Char('v')));
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("Diagnostics"));
+    assert!(text.contains("Structural integrity"));
+    app.on_key(key(KeyCode::Esc));
+    let _ = image_dir;
+}
+
+#[test]
+fn ascii_mode_and_small_terminals_never_panic() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(false);
+    app.ascii = true;
+    for (width, height) in [(120, 40), (80, 24), (40, 12), (20, 8), (10, 4)] {
+        let _ = render_app(&app, width, height);
+    }
+    app.on_key(key(KeyCode::Char('q')));
+    let text = render_app(&app, 80, 24);
+    assert!(text.contains("Are you sure you want to quit?"));
+    let _ = render_app(&app, 30, 12);
+    app.on_key(key(KeyCode::Esc));
+}
+
+#[test]
+fn error_modal_remains_render_visible_until_dismissed() {
+    let (_image_dir, _overlay_dir, app) = app_with_plan(true);
+    let mut app = app;
+    // Drive into progress without a live worker by using the public state.
+    app.focus = MainFocus::Actions;
+    app.action_index = app
+        .actions()
+        .iter()
+        .position(|action| action.id == ActionId::Save)
+        .unwrap();
+    app.on_key(key(KeyCode::Enter));
+    app.finish_deploy(Err("simulated flash failure".into()));
+    let text = render_app(&app, 100, 30);
+    assert!(text.contains("Deployment failed"));
+    assert!(text.contains("simulated flash failure"));
+    app.on_key(key(KeyCode::Char('x')));
+    let text = render_app(&app, 100, 30);
+    assert!(text.contains("simulated flash failure"));
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(app.screen, Screen::Main);
+}

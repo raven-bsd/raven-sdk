@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
+
+[package]
+name = "raven-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "RavenBSD image inspection, validation and offline UFS composition"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+raven-proto-block.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ufs-core.workspace = true
+
+[dev-dependencies]
+ufs-mkfs.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
+
+[package]
+name = "raven-flash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Standalone RavenBSD image composer, inspector and protected SD card flasher"
+
+[[bin]]
+name = "raven-flash"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+raven-flash-core = { path = "../../crates/raven-flash-core" }
+raven-image = { path = "../../crates/raven-image" }
+raven-overlay = { path = "../../crates/raven-overlay" }
+raven-theme = { workspace = true, features = ["config"] }
+ratatui.workspace = true
+ratatui-glamour.workspace = true
+serde_json.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+raven-sdk-e2e = { path = "../../tests/sdk-e2e" }
+tempfile.workspace = true
+ufs-mkfs.workspace = true
+ufs-core.workspace = true
+
+[lints]
+workspace = true

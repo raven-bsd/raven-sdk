@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/raven-image",
+    "crates/raven-overlay",
+    "crates/raven-flash-core",
+    "tools/raven-flash",
+    "tests/sdk-e2e",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+authors = ["Bo Maryniuk and RavenBSD contributors"]
+rust-version = "1.97.1"
+repository = "https://example.invalid/raven-sdk"
+
+[workspace.dependencies]
+anyhow = "1"
+crossterm = "0.29"
+libc = "0.2"
+ratatui = "0.30.2"
+ratatui-glamour = "=0.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+unicode-width = "0.2"
+
+# Portable filesystem, partition and theme crates from RavenBSD, pinned to a
+# published commit. The distributed executable embeds them; no checkout is
+# needed at runtime.
+ravenbsd = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5" }
+ufs-core = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "ufs-core" }
+ufs-inject = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "ufs-inject" }
+ufs-mkfs = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "ufs-mkfs" }
+raven-proto-block = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "raven-proto-block" }
+raven-theme = { git = "https://github.com/raven-bsd/ravenbsd.git", rev = "6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5", package = "raven-theme", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ravenbsd"))'] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

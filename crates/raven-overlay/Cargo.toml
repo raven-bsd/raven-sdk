@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026, Bo Maryniuk and RavenBSD contributors
+
+[package]
+name = "raven-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Deterministic RavenBSD filesystem overlays, ELF validation and space planning"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+raven-image = { path = "../raven-image" }
+sha2.workspace = true
+ufs-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ufs-mkfs.workspace = true
+
+[lints]
+workspace = true
