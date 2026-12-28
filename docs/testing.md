@@ -67,10 +67,10 @@ make verify-real-image REAL_IMAGE=/path/to/ravenbsd-rpi4-0.1-release.img
 ```
 
 It copies the image and sidecars into a temporary directory, composes
-`examples/overlay`, asserts the source and base copy hashes/sidecars are
+`tutorial/overlay`, asserts the source and base copy hashes/sidecars are
 unchanged, verifies developer-modified output metadata and structural/fsck
 integrity, checks GPT partitions, independently reads `/usr/bin/raven-demo` (executable mode preserved
-from the source overlay, root:wheel, content), `/etc/raven-demo.conf`, `/usr/share/raven-demo/message.txt`,
+from the generated tutorial overlay, root:wheel, content, AArch64 ELF), `/etc/raven-demo.conf`, `/usr/share/raven-demo/message.txt`,
 the symlink through the pinned `ufs-core` reader, and
 checks an existing base file's content/mode is preserved.
 

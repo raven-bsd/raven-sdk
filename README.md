@@ -21,7 +21,7 @@ crates/
   raven-flash-core/  Linux device safety, pipeline orchestration, write/verify
 tools/
   raven-flash/       CLI, non-interactive commands, rtop-styled ratatui TUI
-examples/overlay/    working example application overlay
+tutorial/          Rust demo app, overlay and cross-build script
 tests/sdk-e2e/       synthetic fixtures, end-to-end tests, real-image test
 docs/                CLI, overlay, composition, safety and testing reference
 ```
@@ -66,17 +66,20 @@ sufficient for exclusive block-device access and cache invalidation.
 raven-flash inspect /path/to/ravenbsd-rpi4-0.1-release.img
 raven-flash verify  /path/to/ravenbsd-rpi4-0.1-release.img
 
+# Cross-build the tutorial demo app into tutorial/overlay (see tutorial/README.md).
+./tutorial/build-overlay.sh
+
 # Preview an overlay without modifying anything.
 raven-flash preview /path/to/ravenbsd-rpi4-0.1-release.img \
-    --overlay examples/overlay
+    --overlay tutorial/overlay
 
 # Compose a customised image non-interactively (CI-friendly, meaningful exits).
 raven-flash compose /path/to/ravenbsd-rpi4-0.1-release.img \
-    --overlay examples/overlay --output /tmp/ravenbsd-custom.img
+    --overlay tutorial/overlay --output /tmp/ravenbsd-custom.img
 
 # Interactive TUI on a terminal; physical flashing is only available here.
 raven-flash
-raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay examples/overlay
+raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay tutorial/overlay
 
 # List eligible removable SD cards (never writes or selects one).
 raven-flash list
@@ -118,7 +121,7 @@ make verify-real-image REAL_IMAGE=/path/to/ravenbsd-rpi4-0.1-release.img
 
 Tests use synthetic GPT+FAT+UFS images and synthetic device inventories. No
 physical device is accessed or discovered during `make test`. The real-image
-test composes `examples/overlay` into a copy, verifies the base image stayed
+test composes `tutorial/overlay` into a copy, verifies the base image stayed
 unchanged, checks developer metadata, and reads the resulting UFS files
 independently through the pinned `ufs-core` reader. See
 [docs/testing.md](docs/testing.md) for coverage and the QEMU note.

@@ -1,0 +1,4 @@
+RavenBSD SDK tutorial data file
+===============================
+This file was installed from an ordinary overlay directory whose relative
+paths map directly to paths in the customised image's UFS root filesystem.

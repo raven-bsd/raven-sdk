@@ -6,7 +6,7 @@ absolute paths in the target UFS root. No manifest or special structure is
 required.
 
 ```text
-examples/overlay/
+tutorial/overlay/
 ├── usr/
 │   ├── bin/
 │   │   ├── raven-demo                -> /usr/bin/raven-demo
@@ -97,8 +97,9 @@ Automatic filesystem resizing is intentionally not implemented.
 
 ## Example
 
-See [`examples/overlay`](../examples/overlay) and
-[`docs/example-overlay.md`](example-overlay.md). The example installs
-`/usr/bin/raven-demo` (`#!/usr/bin/sh`, executable mode preserved), `/etc/raven-demo.conf`,
-`/usr/share/raven-demo/message.txt` and a symlink. Empty directories are supported
-by the same mapping (tested in the composition suite).
+See [`tutorial/overlay`](../tutorial/overlay) and the
+[tutorial](../tutorial/README.md). The tutorial cross-builds a normal Rust
+program, stages it as `/usr/bin/raven-demo` (an AArch64 executable), installs
+`/etc/raven-demo.conf`, `/usr/share/raven-demo/message.txt` and a symlink.
+Empty directories are supported by the same mapping (tested in the composition
+suite).

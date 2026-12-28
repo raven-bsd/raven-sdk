@@ -1,159 +1,70 @@
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
-# RavenBSD SDK — standalone image composer and flasher
+# Device safety
 
-`raven-flash` is a standalone host-side tool for inspecting, customising and
-safely deploying RavenBSD images. It composes overlays into the UFS root of an
-existing image without mounting it, previews every filesystem change, publishes
-customised images atomically, and writes confirmed images to removable SD cards
-with full read-back verification.
+`raven-flash` treats physical media conservatively. Inspection, verification,
+preview and composition never open or write a block device. Physical writes are
+available only from the interactive TUI after explicit destination selection
+and confirmation. There is no force flag and no non-interactive physical write
+command.
 
-The SDK has no runtime dependency on a RavenBSD source checkout, Cargo, Python
-or an operating-system build. The distributed executable embeds all required
-functionality; portable filesystem, partition and theme code is consumed from
-pinned RavenBSD Git dependencies.
+## Discovery and eligibility
 
-## Repository layout
+`raven-flash list` only inspects Linux sysfs and udev metadata. It never opens
+an ineligible device to read filesystem signatures. A card is eligible only
+when all of these checks pass:
 
-```text
-crates/
-  raven-image/       image validation, inspection, sidecars, atomic UFS composition
-  raven-overlay/     overlay discovery, diff planning, ELF checks, space accounting
-  raven-flash-core/  Linux device safety, pipeline orchestration, write/verify
-tools/
-  raven-flash/       CLI, non-interactive commands, rtop-styled ratatui TUI
-examples/overlay/    working example application overlay
-tests/sdk-e2e/       synthetic fixtures, end-to-end tests, real-image test
-docs/                CLI, overlay, composition, safety and testing reference
-```
+- The device is a local, writable, removable whole disk with a non-zero
+  capacity and a valid kernel disk sequence number.
+- Vendor, model and non-zero serial/identity fields are complete. Duplicate
+  card or reader identities are rejected because they cannot be distinguished.
+- The medium is either an SD card with a valid CID, or a directly attached USB
+  mass-storage card reader with corroborated SD/reader classification and one
+  unambiguous populated removable slot.
+- Internal, virtual, network-backed, software-RADOS, multipath, mounted, swap
+  and layered storage are refused. Kernel partition inventory must agree with
+  the expected boundaries.
 
-`raven-image`, `raven-overlay` and `raven-flash-core` are independent reusable
-libraries. The TUI and CLI depend on them; future SDK tools and a GUI can do the
-same without reimplementing safety or filesystem logic.
+Refusal details are available with `raven-flash list --verbose`. No destination
+is selected by default, including when exactly one card is present.
 
-## Build and install
+## Write preparation
 
-Requirements for building:
+Before a write, the selected card's identity, capacity, topology, kernel disk
+sequence, partition signatures and mount state are revalidated. Eligible direct
+desktop mounts of that card are unmounted without force or lazy detach; the
+mount ID and device number are checked first. Busy filesystems, critical host
+mounts, swap, and layered backing devices are protected recursively. If a mount
+cannot be detached safely, preparation stops.
 
-- Linux x86_64 host (initial supported platform).
-- Rust 1.97.1 (pinned by `rust-toolchain.toml`) with `clippy` and `rustfmt`.
-- `cargo-nextest` for `make test`.
-- `libblkid` development files so the final executable links `libblkid`
-  (Debian/Ubuntu: `libblkid-dev`; Fedora: `libblkid-devel`).
-- Network access for the pinned Git dependencies and crates.io on the first
-  build. `Cargo.lock` pins every dependency.
+The device is then opened with `O_NOFOLLOW | O_CLOEXEC | O_EXCL`, verified to be
+the expected block device, and rechecked. Any replacement, removal, capacity
+change, remount or busy state invalidates the operation. The image is loaded
+and verified as an immutable snapshot before any destination write begins.
 
-```sh
-make            # build the workspace (debug)
-make release    # build the standalone release executable
-make test       # cargo nextest run --locked --workspace
-make clippy     # cargo clippy --locked --workspace --all-targets -- -D warnings
-make install    # install target/release/raven-flash to $(PREFIX)/bin
-```
+## Confirmation and transfer
 
-`make install` defaults to `/usr/local/bin` and supports `PREFIX` and `DESTDIR`.
-The release artifact is `target/release/raven-flash`; users do not need Rust or
-Cargo to run it.
+In the TUI the user explicitly selects a card, chooses the flash action, and
+types the exact device path shown in the dialog. Empty Enter or Escape cancels;
+a wrong path remains in the dialog with an inline error. The warning states that
+writing erases the selected card.
 
-Runtime dependencies of the release executable: a compatible 64-bit Linux
-system with glibc, `libgcc_s.so.1`, `libblkid.so.1`, procfs, sysfs, udev data under `/run/udev`,
-and Linux 5.16 or later (disk sequence ioctls). Flashing requires privileges
-sufficient for exclusive block-device access and cache invalidation.
+Transfer writes the image sequentially, flushes device caches, then reads every
+byte back and compares it with the image snapshot. Progress reports bytes,
+speed, percentage and ETA. Cancellation is accepted only before writing starts;
+once writing, flushing or read-back begins, cancellation is refused to avoid
+leaving an unverified partial write. Errors remain visible until dismissed and a
+failed write is never reported as successful. Images larger than 1 GiB are
+refused for flashing because the original tool's memory bound is preserved.
 
-## Quick start
+## Composition safety
 
-```sh
-# Inspect and verify an official image (structural integrity, sidecars, fsck).
-raven-flash inspect /path/to/ravenbsd-rpi4-0.1-release.img
-raven-flash verify  /path/to/ravenbsd-rpi4-0.1-release.img
+Image composition always writes a separate output path and refuses to overwrite
+existing files or sidecars. It copies the base image read-only into a hidden
+temporary file in the output directory, modifies only the UFS root slice, runs
+UFS fsck and read-back verification, confirms GPT boundaries and boot partition
+bytes are unchanged, then publishes the output, checksum and developer-modified
+manifest atomically. The original image and its sidecars are never modified.
 
-# Preview an overlay without modifying anything.
-raven-flash preview /path/to/ravenbsd-rpi4-0.1-release.img \
-    --overlay examples/overlay
-
-# Compose a customised image non-interactively (CI-friendly, meaningful exits).
-raven-flash compose /path/to/ravenbsd-rpi4-0.1-release.img \
-    --overlay examples/overlay --output /tmp/ravenbsd-custom.img
-
-# Interactive TUI on a terminal; physical flashing is only available here.
-raven-flash
-raven-flash /path/to/ravenbsd-rpi4-0.1-release.img --overlay examples/overlay
-
-# List eligible removable SD cards (never writes or selects one).
-raven-flash list
-```
-
-The TUI uses the same presentation language as RavenBSD `rtop` and Raven
-Setup: palette from `raven-theme`, `ratatui-glamour` rounded gradient panels,
-powerline title segments, gradient section rules, meters and Yes/No buttons.
-See [docs/cli.md](docs/cli.md), [docs/overlays.md](docs/overlays.md),
-[docs/composition.md](docs/composition.md) and
-[docs/device-safety.md](docs/device-safety.md).
-
-## Verification model
-
-Three concepts are reported separately and are never conflated:
-
-- **Structural integrity** — GPT validity and canonical backup, FAT boot
-  geometry, readable UFS root, and (for `verify`/composition) a clean UFS
-  filesystem check.
-- **Checksum validation** — the image SHA-256 compared with `<image>.sha256`
-  and the manifest's declared digest.
-- **Release provenance** — sidecars are unsigned consistency records. Neither
-  official metadata nor developer-modified metadata authenticates the
-  distributor. Use a trusted checksum channel when downloading releases.
-
-Images produced by `raven-flash compose` carry explicit developer-modified
-metadata (`"developer_modified": true`, `"verification": "developer-modified"`,
-`"official": false`) and are never classified as official release metadata.
-The original image and its sidecars are never modified.
-
-## Testing
-
-```sh
-make test
-make clippy
-# Focused end-to-end check against a copy of a real release image:
-make verify-real-image REAL_IMAGE=/path/to/ravenbsd-rpi4-0.1-release.img
-```
-
-Tests use synthetic GPT+FAT+UFS images and synthetic device inventories. No
-physical device is accessed or discovered during `make test`. The real-image
-test composes `examples/overlay` into a copy, verifies the base image stayed
-unchanged, checks developer metadata, and reads the resulting UFS files
-independently through the pinned `ufs-core` reader. See
-[docs/testing.md](docs/testing.md) for coverage and the QEMU note.
-
-## Known limitations
-
-- No authenticated release signing exists in the image metadata; sidecars prove
-  consistency only.
-- Composition accepts RavenBSD-style images with a canonical GPT, a FAT boot
-  partition and a UFS root partition. Automatic partition resizing, creating
-  filesystems or rebuilding kernel/initfs/userland are out of scope.
-- Overlay operations add, replace and merge files, symlinks and directories.
-  Deletions/whiteouts, hard-link preservation, ACLs and extended attributes are
-  not implemented. Existing directory metadata is preserved; new directories
-  take overlay ownership `root:wheel` (0:0) and mode.
-- ELF architecture validation derives the target architecture from ELF files in
-  the selected image (never a hardcoded platform). Missing dynamic-library
-  reporting is best effort: `DT_NEEDED` entries are searched in standard native
-  paths and planned overlay paths; ELF files larger than 64 MiB skip dependency
-  scanning, and dynamic loader search rules such as `RPATH` are not evaluated.
-- Composition needs temporary space for a complete copy of the base image in
-  the output directory. Insufficient host or UFS space is reported before
-  publishing. Abrupt process termination may leave a hidden temporary file, but
-  never a partial image at the output path.
-- Physical flashing is Linux x86_64 only and requires eligible removable media
-  with positive SD/card-reader identification. Image snapshots for flashing are
-  limited to 1 GiB, preserving the original utility's memory bound.
-- TUI rendering, navigation, cancellation and error states are unit-tested with
-  synthetic inventories. A Pi 4 QEMU boot smoke test is not part of `make test`;
-  see [docs/testing.md](docs/testing.md).
-
-## Licence and provenance
-
-BSD-3-Clause (see `LICENSE` and `NOTICE`). The Linux safety backend and transfer
-logic originate from RavenBSD `tools/raven-flash`. UFS, GPT, FAT, theme and
-portable crates are pinned to RavenBSD commit
-`6cf4bedfb39d5452f64b0da67f3ab84ab86e81b5`. The TUI presentation adapts
-RavenBSD `rtop` (Apache-2.0); see `LICENSES/Apache-2.0.txt`.
+Sidecars are unsigned consistency records, not authenticated provenance.
+Composed images are explicitly marked developer-modified and are never
+classified as official release images.

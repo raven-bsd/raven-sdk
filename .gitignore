@@ -1,1 +1,4 @@
 /target/
+/tutorial/build/
+/tutorial/overlay/usr/bin/raven-demo
+/tutorial/output/
