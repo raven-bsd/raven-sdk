@@ -124,6 +124,17 @@ pub enum BrowserKind {
     File,
 }
 
+/// One asynchronous image verification request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRequest {
+    /// Increasing selection generation.
+    pub generation: u64,
+    /// Path to inspect.
+    pub path: PathBuf,
+    /// Expected digest for reopening the last saved copy as-is.
+    pub expected_saved_digest: Option<String>,
+}
+
 /// One browser row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserEntry {
@@ -246,6 +257,11 @@ pub enum Modal {
         /// Selected button (defaults to No).
         choice: YesNo,
     },
+    /// Read-only selected image information.
+    ImageInfo {
+        /// Scroll offset in wrapped lines.
+        scroll: usize,
+    },
     /// Exact device-path confirmation bound to the selected snapshot.
     ConfirmDevice {
         /// Explicitly selected device snapshot.
@@ -301,6 +317,12 @@ pub struct App {
     pub loaded_image: Option<OpenedImage>,
     /// Last image loading error (persistent until next selection).
     pub image_error: Option<String>,
+    /// Monotonic image verification generation.
+    image_generation: u64,
+    /// Queued image request for the terminal worker.
+    image_request: Option<ImageRequest>,
+    /// Currently outstanding image verification.
+    image_loading: Option<ImageRequest>,
     /// Staged Customise edits.
     pub draft: Draft,
     /// Per-user browser history and recent images.
@@ -369,6 +391,9 @@ impl App {
             theme,
             loaded_image: None,
             image_error: None,
+            image_generation: 0,
+            image_request: None,
+            image_loading: None,
             draft: Draft::default(),
             history: HistoryStore::from_default(),
             devices: Vec::new(),
@@ -555,13 +580,113 @@ impl App {
         self.devices_note = note;
     }
 
-    /// Select and inspect a base image.
+    /// Select and inspect a base image synchronously (CLI startup and tests).
     pub fn select_image(&mut self, path: PathBuf) {
-        match open_image(&path) {
+        self.image_generation = self.image_generation.wrapping_add(1);
+        self.image_request = None;
+        self.image_loading = None;
+        let request = ImageRequest {
+            generation: self.image_generation,
+            path: path.clone(),
+            expected_saved_digest: None,
+        };
+        self.image_loading = Some(request.clone());
+        let result = open_image(&path).map_err(|error| format!("{error:#}"));
+        self.apply_image_result(request, result);
+    }
+
+    /// Queue asynchronous verification for a selected image.
+    pub fn request_image(&mut self, path: PathBuf) {
+        self.image_generation = self.image_generation.wrapping_add(1);
+        let request = ImageRequest {
+            generation: self.image_generation,
+            path,
+            expected_saved_digest: None,
+        };
+        self.notice = Some(format!(
+            "Verifying {}...",
+            request
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| request.path.display().to_string())
+        ));
+        self.image_request = Some(request.clone());
+        self.image_loading = Some(request);
+        self.normalize_focus();
+    }
+
+    /// Take the next verification request for the terminal worker.
+    pub fn take_image_request(&mut self) -> Option<ImageRequest> {
+        self.image_request.take()
+    }
+
+    /// Current in-flight verification request, if any.
+    pub fn pending_image_request(&self) -> Option<ImageRequest> {
+        self.image_loading.clone()
+    }
+
+    /// Whether image verification is still outstanding.
+    pub fn image_verification_pending(&self) -> bool {
+        self.image_loading.is_some()
+    }
+
+    /// Path currently being verified, if any.
+    pub fn pending_image_path(&self) -> Option<&Path> {
+        self.image_loading
+            .as_ref()
+            .map(|request| request.path.as_path())
+    }
+
+    /// Cancel outstanding image verification without changing the selection.
+    pub fn cancel_image_verification(&mut self) {
+        if self.image_loading.take().is_some() {
+            self.image_generation = self.image_generation.wrapping_add(1);
+            self.image_request = None;
+            self.notice = Some("Image verification cancelled.".into());
+        }
+    }
+
+    /// Apply a completed verification only when it matches the live request.
+    pub fn apply_image_result(
+        &mut self,
+        request: ImageRequest,
+        result: Result<OpenedImage, String>,
+    ) {
+        if self.image_loading.as_ref() != Some(&request) {
+            return;
+        }
+        self.image_loading = None;
+        self.image_request = None;
+        if let Some(expected_digest) = request.expected_saved_digest {
+            match result {
+                Ok(opened)
+                    if opened.info.sha256 == expected_digest
+                        && opened.info.verification.developer_modified
+                        && opened.info.verification.deployable() =>
+                {
+                    self.draft.overlays.clear();
+                    self.draft.selected_overlay = 0;
+                    self.set_image(opened);
+                    self.tab = Tab::Flash;
+                    self.set_focus(ControlId::DeviceList);
+                    self.notice =
+                        Some("Saved copy selected. Choose a card, then choose Flash.".into());
+                }
+                Ok(_) => {
+                    self.notice = Some("Cannot use saved copy: image or sidecars changed".into());
+                }
+                Err(error) => {
+                    self.notice = Some(format!("Cannot use saved copy: {error}"));
+                }
+            }
+            return;
+        }
+        match result {
             Ok(opened) => self.set_image(opened),
             Err(error) => {
                 self.loaded_image = None;
-                self.image_error = Some(format!("{}: {error}", path.display()));
+                self.image_error = Some(format!("{}: {error}", request.path.display()));
                 self.recompute_plan();
                 self.normalize_focus();
             }
@@ -590,30 +715,19 @@ impl App {
     }
 
     fn use_saved_copy(&mut self) {
-        let Some((path, digest)) = &self.saved_copy else {
+        let Some((path, digest)) = self.saved_copy.clone() else {
             return;
         };
-        match open_image(path) {
-            Ok(opened)
-                if opened.info.sha256 == *digest
-                    && opened.info.verification.developer_modified
-                    && opened.info.verification.deployable() =>
-            {
-                self.draft.overlays.clear();
-                self.draft.selected_overlay = 0;
-                self.set_image(opened);
-                self.tab = Tab::Flash;
-                self.set_focus(ControlId::DeviceList);
-                self.notice = Some("Saved copy selected. Choose a card, then choose Flash.".into());
-            }
-            result => {
-                let reason = result
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "image or sidecars changed".into());
-                self.notice = Some(format!("Cannot use saved copy: {reason}"));
-            }
-        }
+        self.image_generation = self.image_generation.wrapping_add(1);
+        let request = ImageRequest {
+            generation: self.image_generation,
+            path,
+            expected_saved_digest: Some(digest),
+        };
+        self.notice = Some("Verifying saved copy...".into());
+        self.image_request = Some(request.clone());
+        self.image_loading = Some(request);
+        self.normalize_focus();
     }
 
     /// Add an ordered overlay directory.
@@ -807,7 +921,7 @@ impl App {
                 }
                 self.close_browser();
                 self.image_error = None;
-                self.select_image(entry.path);
+                self.request_image(entry.path);
             }
             BrowserKind::Parent => {
                 self.browser_navigate_parent();
@@ -840,7 +954,7 @@ impl App {
                     BrowserPurpose::Image => {
                         self.close_browser();
                         self.image_error = None;
-                        self.select_image(entry.path);
+                        self.request_image(entry.path);
                     }
                     BrowserPurpose::Overlay => {
                         if let Some(browser) = self.browser.as_mut() {
@@ -918,7 +1032,7 @@ impl App {
                 } else if is_regular_or_symlink_file(&path) {
                     self.close_browser();
                     self.image_error = None;
-                    self.select_image(path);
+                    self.request_image(path);
                 } else {
                     browser.error = Some("path is not a regular image file".into());
                 }
@@ -987,7 +1101,10 @@ impl App {
         let base_deployable = self
             .image_info()
             .is_some_and(|info| info.verification.deployable());
-        let flash_reason = if !image {
+        let verifying = self.image_loading.is_some();
+        let flash_reason = if verifying {
+            "image verification in progress".to_owned()
+        } else if !image {
             "open a verified image first".to_owned()
         } else if !base_deployable {
             self.image_info()
@@ -1001,7 +1118,9 @@ impl App {
         } else {
             "review and type the exact device path to confirm".into()
         };
-        let save_reason = if !image {
+        let save_reason = if verifying {
+            "image verification in progress".to_owned()
+        } else if !image {
             "select a base image first".to_owned()
         } else if !overlays {
             "add an overlay directory first".into()
@@ -1012,8 +1131,10 @@ impl App {
         } else {
             "compose, verify and atomically publish a customised image".into()
         };
-        let save_enabled = image && overlays && plan_ready && self.draft.output.is_some();
-        let flash_enabled = image && selected_device.is_some() && device_fits && base_deployable;
+        let save_enabled =
+            !verifying && image && overlays && plan_ready && self.draft.output.is_some();
+        let flash_enabled =
+            !verifying && image && selected_device.is_some() && device_fits && base_deployable;
         let preview_reason = if !image {
             "select a base image first".into()
         } else if !overlays {
@@ -1496,6 +1617,50 @@ impl App {
         }
     }
 
+    /// Read-only image information lines for the `i` popup.
+    pub fn image_details_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(path) = self.pending_image_path() {
+            lines.push(format!("Verification pending  {}", path.display()));
+        }
+        match &self.loaded_image {
+            Some(opened) => {
+                let info = &opened.info;
+                lines.push(format!(
+                    "Declared architecture {}",
+                    info.architecture.as_deref().unwrap_or("(unknown)")
+                ));
+                match raven_overlay::detect_image_arch(opened) {
+                    Ok((Some(arch), Some(source))) => {
+                        lines.push(format!("Derived architecture  {arch} (from {source})"))
+                    }
+                    _ => {
+                        if let Some(arch) = self
+                            .draft
+                            .plan
+                            .as_ref()
+                            .and_then(|plan| plan.target_arch.map(|arch| arch.label()))
+                        {
+                            lines.push(format!("Derived architecture  {arch} (from overlay plan)"));
+                        } else {
+                            lines.push("Derived architecture  (unknown)".into());
+                        }
+                    }
+                }
+                lines.push(String::new());
+                lines.extend(crate::cli::inspection_lines(opened, true));
+                if let Some(reason) = info.verification.deployment_blocker() {
+                    lines.push(format!("Deployment blocker    {reason}"));
+                }
+            }
+            None => lines.push("No verified image loaded.".into()),
+        }
+        if let Some(error) = &self.image_error {
+            lines.push(format!("Image error           {error}"));
+        }
+        lines
+    }
+
     /// Build diagnostics lines for the `v` modal.
     pub fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
@@ -1628,6 +1793,26 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::Diagnostics { scroll }),
             },
+            Some(Modal::ImageInfo { mut scroll }) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::ImageInfo { scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Some(Modal::ImageInfo { scroll });
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    self.modal = Some(Modal::ImageInfo { scroll });
+                }
+                KeyCode::PageDown => {
+                    scroll = scroll.saturating_add(10);
+                    self.modal = Some(Modal::ImageInfo { scroll });
+                }
+                _ => self.modal = Some(Modal::ImageInfo { scroll }),
+            },
             Some(Modal::Quit { mut choice }) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {}
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
@@ -1741,6 +1926,9 @@ impl App {
             KeyCode::Char('v') => {
                 self.modal = Some(Modal::Diagnostics { scroll: 0 });
             }
+            KeyCode::Char('i') => {
+                self.modal = Some(Modal::ImageInfo { scroll: 0 });
+            }
             KeyCode::Char('r') => {
                 self.request_refresh();
                 self.notice = Some("Refreshing eligible devices...".into());
@@ -1754,7 +1942,11 @@ impl App {
                 self.notice = None;
             }
             KeyCode::Esc => {
-                self.notice = None;
+                if self.image_verification_pending() {
+                    self.cancel_image_verification();
+                } else {
+                    self.notice = None;
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_main(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_main(1),

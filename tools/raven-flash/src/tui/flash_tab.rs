@@ -93,6 +93,36 @@ fn render_image(buf: &mut Buffer, area: Rect, app: &App) {
         Style::new().fg(theme.highlight)
     };
     let browse_x = content.right().saturating_sub(browse_width).max(content.x);
+    if let Some(path) = app.pending_image_path() {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let name = shorten_suffix(&name, usize::from(width.saturating_sub(browse_width + 2)));
+        let text = format!("Verifying {name}...");
+        put(
+            buf,
+            content.x,
+            y,
+            width.saturating_sub(browse_width + 1),
+            &text,
+            Style::new()
+                .fg(theme.highlight)
+                .add_modifier(Modifier::BOLD),
+        );
+        put(buf, browse_x, y, browse_width, browse, browse_style);
+        if y + 1 < content.bottom() {
+            put(
+                buf,
+                content.x,
+                y + 1,
+                width,
+                "Checking structure, checksum and sidecars.",
+                Style::new().fg(theme.muted),
+            );
+        }
+        return;
+    }
     if let Some(info) = app.image_info() {
         let name = info
             .path

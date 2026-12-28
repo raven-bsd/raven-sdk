@@ -61,11 +61,11 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
     let hints = match app.screen {
         Screen::Main if app.saved_copy.is_some() && !app.direct_custom() => {
-            " s use saved image  Tab focus  ←→ tabs  Enter activate  r refresh/unmount  v details  q quit "
+            " s use saved image  Tab focus  ←→ tabs  Enter activate  i details  F1 help  q quit "
                 .to_owned()
         }
         Screen::Main => {
-            " q quit  Tab focus  ←→ tabs  ↑↓ select  Enter activate  F1 help  v details ".to_owned()
+            " q quit  Tab focus  ←→ tabs  ↑↓ select  Enter activate  i details  F1 help ".to_owned()
         }
         Screen::Browser => {
             " Enter open/select  ← parent  p path  r refresh  Esc back  F1 help ".to_owned()
@@ -1008,6 +1008,23 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                     button: "Close",
                     desired_width: 88,
                     desired_height: 30,
+                },
+            );
+        }
+        Modal::ImageInfo { scroll } => {
+            let width = canvas.width.saturating_sub(4).clamp(20, 100);
+            let lines = wrap_result(&app.image_details_lines(), usize::from(width - 6));
+            render_scrolling_modal(
+                buf,
+                app,
+                ScrollingModal {
+                    canvas,
+                    scroll: *scroll,
+                    title: "Image information",
+                    lines: &lines,
+                    button: "Close",
+                    desired_width: 100,
+                    desired_height: 34,
                 },
             );
         }

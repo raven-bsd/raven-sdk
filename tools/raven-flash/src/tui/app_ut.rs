@@ -85,6 +85,14 @@ fn activate_action(app: &mut App, id: ActionId) {
     press(app, KeyCode::Enter);
 }
 
+fn complete_image_request(app: &mut App) {
+    let Some(request) = app.take_image_request() else {
+        return;
+    };
+    let result = raven_image::open_image(&request.path).map_err(|error| format!("{error:#}"));
+    app.apply_image_result(request, result);
+}
+
 fn ready_app(sidecars: bool) -> (Workspace, App) {
     let workspace = workspace(183, sidecars);
     let mut app = base_app();
@@ -131,6 +139,9 @@ fn browser_navigates_opened_directory_and_selects_image() {
     }
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Main);
+    assert!(app.image_verification_pending());
+    complete_image_request(&mut app);
+    assert!(!app.image_verification_pending());
     assert!(app.loaded_image.is_some());
     assert!(app.image_error.is_none());
     assert!(app.draft.overlays.is_empty());
@@ -440,6 +451,7 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     restarted.saved_copy = latest_copy(saved.parent().unwrap());
     assert_eq!(restarted.actions()[0].id, ActionId::OpenSaved);
     press(&mut restarted, KeyCode::Char('s'));
+    complete_image_request(&mut restarted);
     assert!(restarted.direct_custom());
     assert_eq!(restarted.image_info().unwrap().path, saved);
     assert!(restarted.selected_device.is_none());
@@ -453,6 +465,7 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     assert_eq!(app.image_info().unwrap().path, original);
     assert_eq!(app.draft.overlays.len(), 1);
     press(&mut app, KeyCode::Char('s'));
+    complete_image_request(&mut app);
     assert_eq!(app.image_info().unwrap().path, saved);
     assert!(app.direct_custom());
     assert_eq!(app.tab, Tab::Flash);
@@ -603,6 +616,7 @@ fn changed_copy_does_not_discard_the_editing_session() {
     let original = app.image_info().unwrap().path.clone();
     app.saved_copy = Some((original.clone(), "changed".into()));
     press(&mut app, KeyCode::Char('s'));
+    complete_image_request(&mut app);
     assert_eq!(app.draft.overlays.len(), 1);
     assert_eq!(app.image_info().unwrap().path, original);
     assert!(app.notice.unwrap().contains("Cannot use saved copy"));
@@ -898,6 +912,116 @@ fn repeat_and_release_never_authorize_a_card_write() {
     assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
     assert!(app.take_worker_request().is_none());
     assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn image_verification_is_generation_bound_and_disables_deployment() {
+    let workspace_a = workspace(183, true);
+    let workspace_b = workspace(184, true);
+    let mut app = base_app();
+    app.select_image(workspace_b.fixture.image.clone());
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_device, Some(card.clone()));
+    assert!(
+        app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Flash)
+            .unwrap()
+            .enabled
+    );
+
+    app.request_image(workspace_a.fixture.image.clone());
+    let request_a = app.take_image_request().expect("A request");
+    assert!(app.image_verification_pending());
+    let flash = app
+        .actions()
+        .into_iter()
+        .find(|action| action.id == ActionId::Flash)
+        .unwrap();
+    assert!(!flash.enabled);
+    assert!(flash.hint.contains("verification in progress"));
+
+    app.request_image(workspace_b.fixture.image.clone());
+    let request_b = app.take_image_request().expect("B request");
+    let opened_a = raven_image::open_image(&request_a.path).unwrap();
+    app.apply_image_result(request_a, Ok(opened_a));
+    assert_eq!(
+        app.image_info().unwrap().path,
+        workspace_b.fixture.image,
+        "slow A must not overwrite newer B"
+    );
+    assert!(app.image_verification_pending());
+
+    let opened_b = raven_image::open_image(&request_b.path).unwrap();
+    app.apply_image_result(request_b, Ok(opened_b));
+    assert!(!app.image_verification_pending());
+    assert_eq!(app.image_info().unwrap().path, workspace_b.fixture.image);
+    assert_eq!(
+        app.selected_device,
+        Some(card),
+        "matching destination is retained"
+    );
+
+    app.request_image(workspace_a.fixture.image.clone());
+    let cancelled = app.take_image_request().unwrap();
+    let previous = app.image_info().unwrap().path.clone();
+    app.cancel_image_verification();
+    assert!(!app.image_verification_pending());
+    let opened_a = raven_image::open_image(&cancelled.path).unwrap();
+    app.apply_image_result(cancelled, Ok(opened_a));
+    assert_eq!(app.image_info().unwrap().path, previous);
+}
+
+#[test]
+fn unverified_images_expose_details_without_enabling_deployment() {
+    let workspace = workspace(183, true);
+    let dir = tempfile::tempdir().unwrap();
+    let tampered = dir.path().join("ravenbsd-official.img");
+    fs::copy(&workspace.fixture.image, &tampered).unwrap();
+    fs::write(
+        tampered.with_file_name("ravenbsd-official.img.sha256"),
+        format!("{}  ravenbsd-official.img\n", "0".repeat(64)),
+    )
+    .unwrap();
+    fs::copy(
+        workspace.fixture.image.with_extension("manifest.json"),
+        tampered.with_extension("manifest.json"),
+    )
+    .unwrap();
+    let mut app = base_app();
+    let _ = app.take_discovery_request();
+    app.select_image(tampered.clone());
+    assert!(app.image_info().is_some());
+    assert!(!app.image_info().unwrap().verification.deployable());
+    assert!(!app.direct_custom());
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        !app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Flash)
+            .unwrap()
+            .enabled
+    );
+    let lines = app.image_details_lines().join("\n");
+    assert!(lines.contains("Classification"));
+    assert!(lines.contains("SHA-256"));
+    assert!(lines.contains("Checksum validation"));
+    assert!(lines.contains("Manifest consistency"));
+    assert!(lines.contains("Declared architecture"));
+    assert!(lines.contains("Derived architecture"));
+    assert!(lines.contains("GPT layout"));
+    assert!(lines.contains("Image profile"));
+    assert!(lines.contains("Deployment blocker"));
+    assert!(app.take_worker_request().is_none());
+    assert!(app.take_discovery_request().is_none());
 }
 
 #[test]

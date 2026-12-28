@@ -25,6 +25,14 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
+fn complete_image_request(app: &mut App) {
+    let Some(request) = app.take_image_request() else {
+        return;
+    };
+    let result = raven_image::open_image(&request.path).map_err(|error| format!("{error:#}"));
+    app.apply_image_result(request, result);
+}
+
 fn render_terminal(app: &App, width: u16, height: u16) -> Terminal<TestBackend> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -153,6 +161,7 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
         saved.display().to_string()
     );
     app.on_key(key(KeyCode::Enter));
+    complete_image_request(&mut app);
     let text = render_app(&app, 100, 34);
     assert!(text.contains("Customised"));
     assert!(text.contains("Flash as-is"));
@@ -264,6 +273,26 @@ fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
 
     app.set_devices(vec![card.clone(), card], None);
     assert!(app.selected_device.is_none());
+}
+
+#[test]
+fn image_information_popup_shows_verification_details() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.on_key(key(KeyCode::Char('i')));
+    assert!(matches!(app.modal, Some(Modal::ImageInfo { scroll: 0 })));
+    let text = render_app(&app, 110, 34);
+    assert!(text.contains("Image information"));
+    assert!(text.contains("Declared architecture"));
+    assert!(text.contains("Derived architecture"));
+    assert!(text.contains("SHA-256"));
+    assert!(text.contains("Checksum validation"));
+    assert!(text.contains("Manifest consistency"));
+    assert!(text.contains("GPT layout"));
+    assert!(text.contains("Close"));
+    app.on_key(key(KeyCode::Down));
+    assert!(matches!(app.modal, Some(Modal::ImageInfo { scroll: 1 })));
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
 }
 
 #[test]

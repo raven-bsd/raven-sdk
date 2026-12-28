@@ -13,7 +13,7 @@ pub mod render;
 pub mod theme;
 
 use crate::device_session::Session;
-use app::{App, Modal};
+use app::{App, ImageRequest, Modal};
 use crossterm::{
     event::{self, Event, KeyEventKind},
     terminal::{
@@ -24,6 +24,7 @@ use raven_flash_core::{
     DeployResult, PipelineProgress, device_inventory_with, prepare_refresh, run_deploy,
     run_deploy_with,
 };
+use raven_image::{OpenedImage, open_image};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::collections::BTreeMap;
 use std::io;
@@ -58,6 +59,34 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     owns_session: bool,
+}
+
+struct ImageWorker {
+    receiver: Receiver<(ImageRequest, Result<OpenedImage, String>)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+enum ImageOutcome {
+    Value(ImageRequest, Box<Result<OpenedImage, String>>),
+    Disconnected,
+}
+
+fn spawn_image_worker(request: ImageRequest) -> ImageWorker {
+    let (sender, receiver) = channel();
+    let handle = thread::spawn(move || {
+        let result = open_image(&request.path).map_err(|error| format!("{error:#}"));
+        let _ = sender.send((request, result));
+    });
+    ImageWorker {
+        receiver,
+        handle: Some(handle),
+    }
+}
+
+fn finish_image_worker(mut worker: ImageWorker) {
+    if let Some(handle) = worker.handle.take() {
+        let _ = handle.join();
+    }
 }
 
 fn spawn_worker(
@@ -224,12 +253,49 @@ fn run_loop(
     modes: &TerminalModes,
 ) -> io::Result<()> {
     let mut worker: Option<Worker> = None;
+    let mut image_worker: Option<ImageWorker> = None;
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
     let mut theme_stamp = theme::source_stamp();
     let mut probes = BTreeMap::new();
     let result = (|| -> io::Result<()> {
         loop {
+            if let Some(request) = app.take_image_request() {
+                drop(image_worker.take());
+                image_worker = Some(spawn_image_worker(request));
+                dirty = true;
+            }
+            let image_outcome =
+                image_worker
+                    .as_ref()
+                    .and_then(|active| match active.receiver.try_recv() {
+                        Ok((request, result)) => {
+                        Some(ImageOutcome::Value(request, Box::new(result)))
+                    }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            Some(ImageOutcome::Disconnected)
+                        }
+                    });
+            if let Some(outcome) = image_outcome {
+                if let Some(finished) = image_worker.take() {
+                    finish_image_worker(finished);
+                }
+                match outcome {
+                    ImageOutcome::Value(request, result) => {
+                        app.apply_image_result(request, *result);
+                    }
+                    ImageOutcome::Disconnected => {
+                        if let Some(request) = app.pending_image_request() {
+                            app.apply_image_result(
+                                request,
+                                Err("image verification worker terminated".into()),
+                            );
+                        }
+                    }
+                }
+                dirty = true;
+            }
             if let Some((minimum, prepare)) = app.take_discovery_request() {
                 let mut failed = false;
                 let mut prepared = BTreeMap::new();
@@ -373,11 +439,12 @@ fn run_loop(
                 flush?;
                 dirty = false;
             }
-            let timeout = if worker.is_some() {
-                Duration::from_millis(30)
-            } else {
-                Duration::from_millis(250)
-            };
+            let timeout =
+                if worker.is_some() || image_worker.is_some() || app.image_verification_pending() {
+                    Duration::from_millis(30)
+                } else {
+                    Duration::from_millis(250)
+                };
             match event::poll(timeout) {
                 Ok(true) => match event::read() {
                     Ok(Event::Resize(_, _)) => dirty = true,
@@ -415,5 +482,6 @@ fn run_loop(
             let _ = handle.join();
         }
     }
+    let _ = image_worker.take();
     result
 }
