@@ -12,12 +12,15 @@ use crate::device_session::Session;
 use app::{App, Modal};
 use crossterm::{
     event::{self, Event, KeyEventKind},
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+    terminal::{
+        BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use raven_flash_core::{
     DeployResult, PipelineProgress, device_inventory_with, prepare_refresh, run_deploy,
     run_deploy_with,
 };
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -50,6 +53,7 @@ struct Worker {
     receiver: Receiver<WorkerMessage>,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    owns_session: bool,
 }
 
 fn spawn_worker(
@@ -58,6 +62,7 @@ fn spawn_worker(
     session: Option<Session>,
 ) -> Worker {
     let (sender, receiver) = channel();
+    let owns_session = session.is_some();
     let thread_cancel = cancel.clone();
     let handle = thread::spawn(move || {
         let mut report = |sample| {
@@ -80,7 +85,51 @@ fn spawn_worker(
         receiver,
         cancel,
         handle: Some(handle),
+        owns_session,
     }
+}
+
+// Crossterm caches the original shell mode. Keep that cache intact across
+// helper handoffs; another process can change the real tty behind its back.
+struct TerminalModes {
+    shell: Termios,
+    dashboard: Termios,
+}
+
+impl TerminalModes {
+    fn handoff<T>(
+        &self,
+        terminal: &mut ratatui::DefaultTerminal,
+        operation: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        terminal.show_cursor()?;
+        crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+        tcsetattr(io::stdin(), OptionalActions::Now, &self.shell)?;
+        let result = operation();
+        self.reclaim()?;
+        crossterm::execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+        // A fresh screen needs a fresh diff buffer. Avoid Terminal::clear(),
+        // which may block waiting for a cursor-position reply from the tty.
+        *terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
+        Ok(result)
+    }
+
+    fn reclaim(&self) -> io::Result<()> {
+        tcsetattr(io::stdin(), OptionalActions::Now, &self.dashboard)?;
+        Ok(())
+    }
+}
+
+fn finish_worker(mut worker: Worker, modes: &TerminalModes) -> io::Result<()> {
+    if let Some(handle) = worker.handle.take() {
+        let _ = handle.join();
+    }
+    // The session waits for sudo on drop. Its final tty reset happens AFTER
+    // the confirmation handoff, even on cancellation or a failed deployment.
+    if worker.owns_session {
+        modes.reclaim()?;
+    }
+    Ok(())
 }
 
 /// Run the interactive TUI until the user quits or the terminal closes.
@@ -91,8 +140,15 @@ pub fn run(options: Options) -> io::Result<()> {
         options.image,
         options.overlays,
     );
+    let shell = tcgetattr(io::stdin())?;
     let mut terminal = ratatui::try_init()?;
-    let result = run_loop(&mut terminal, &mut app);
+    let result = (|| {
+        let modes = TerminalModes {
+            shell,
+            dashboard: tcgetattr(io::stdin())?,
+        };
+        run_loop(&mut terminal, &mut app, &modes)
+    })();
     ratatui::restore();
     result
 }
@@ -106,6 +162,7 @@ fn terminal_hangup(error: &io::Error) -> bool {
 
 fn authorize(
     terminal: &mut ratatui::DefaultTerminal,
+    modes: &TerminalModes,
     path: &str,
     key: &str,
     probe: bool,
@@ -113,21 +170,20 @@ fn authorize(
     let exe = std::env::current_exe()?;
     // Return the terminal to sudo. Never read credentials into the TUI or
     // elevate image composition, the browser, or the interactive application.
-    ratatui::restore();
     let (operation, flag) = if probe {
         ("inspect", "--probe-card")
     } else {
         ("unmount and inspect", "--unmount-identified-card")
     };
-    eprintln!("Raven Flash: authorization required to {operation} {path}.");
-    let result = std::process::Command::new("/usr/bin/sudo")
-        .arg("--")
-        .arg(exe)
-        .args([flag, key])
-        .stdin(std::process::Stdio::inherit())
-        .output();
-    *terminal = ratatui::try_init()?;
-    let output = result?;
+    let output = modes.handoff(terminal, || {
+        eprintln!("Raven Flash: authorization required to {operation} {path}.");
+        std::process::Command::new("/usr/bin/sudo")
+            .arg("--")
+            .arg(exe)
+            .args([flag, key])
+            .stdin(std::process::Stdio::inherit())
+            .output()
+    })??;
     anyhow::ensure!(
         output.status.success(),
         "{operation} failed: {}",
@@ -158,7 +214,11 @@ fn probe_token(
     }
 }
 
-fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+fn run_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    modes: &TerminalModes,
+) -> io::Result<()> {
     let mut worker: Option<Worker> = None;
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
@@ -176,7 +236,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                         .map(|d| (d.name.as_str(), d.disk_seq));
                     app.notice = Some(
                         match prepare_refresh(minimum, selected, |path, key| {
-                            authorize(terminal, path, key, false)
+                            authorize(terminal, modes, path, key, false)
                                 .and_then(|output| {
                                     let (key, token) = output.split_once(':').ok_or_else(|| {
                                         anyhow::anyhow!("invalid preparation response")
@@ -199,7 +259,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                 match device_inventory_with(minimum, |path, key| {
                     anyhow::ensure!(!failed, "authorization cancelled or failed");
                     let token = probe_token(&previous, prepared.get(path), key, prepare, || {
-                        authorize(terminal, path, key, true)
+                        authorize(terminal, modes, path, key, true)
                     })
                     .inspect_err(|_| failed = prepare)?;
                     probes.insert(key.to_owned(), token.clone());
@@ -232,13 +292,19 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                     .get(*device_index)
                     .and_then(|d| d.authorized_identity())
             {
-                ratatui::restore();
-                let result = Session::start(identity);
-                *terminal = ratatui::try_init()?;
+                let result = modes.handoff(terminal, || Session::start(identity))?;
                 match result {
                     Ok(Some((authorized, typed))) => {
                         app.confirm_authorized(typed);
-                        session = Some(authorized);
+                        if app.progress.is_some() {
+                            session = Some(authorized);
+                        } else {
+                            drop(authorized);
+                            modes.reclaim()?;
+                            app.card_session_failed(
+                                "Confirmed destination no longer matches the selection.".into(),
+                            );
+                        }
                     }
                     Ok(None) => app.confirm_authorized(String::new()),
                     Err(error) => {
@@ -267,26 +333,21 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Resul
                             if app.progress.as_ref().is_some_and(|p| p.request.flash) {
                                 probes.clear();
                             }
-                            app.finish_deploy(result);
-                            if let Some(mut finished) = worker.take()
-                                && let Some(handle) = finished.handle.take()
-                            {
-                                let _ = handle.join();
+                            if let Some(finished) = worker.take() {
+                                finish_worker(finished, modes)?;
                             }
+                            app.finish_deploy(result);
                             dirty = true;
                             break;
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            if worker.is_some() {
+                            if let Some(finished) = worker.take() {
+                                finish_worker(finished, modes)?;
+                                probes.clear();
                                 app.finish_deploy(Err(
                                     "worker terminated without reporting a result".into(),
                                 ));
-                                if let Some(mut finished) = worker.take()
-                                    && let Some(handle) = finished.handle.take()
-                                {
-                                    let _ = handle.join();
-                                }
                                 dirty = true;
                             }
                             break;

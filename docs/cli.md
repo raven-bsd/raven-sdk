@@ -117,8 +117,10 @@ last saved copy in this session. Use Up/Down to scroll long results.
 
 On later launches, the image browser marks SDK copies with `[Custom]` based
 on their manifest. Opening the file verifies its contents and sidecars. For
-**Flash as-is**, select the destination with Enter, then Tab to **Flash saved
-image**. No write starts without exact device-path confirmation.
+**Flash as-is**, select the destination with Enter. Focus moves to **Flash saved
+image**. Press Enter to review and type the exact device path once. After
+verification, Enter or Esc closes the result. Opening another image preserves
+an explicit selection only when the entire card inventory still matches.
 
 - `Tab` / `Shift-Tab` — move focus between Image, Overlays, Output, Destinations
   and Actions.

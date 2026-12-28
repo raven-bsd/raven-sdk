@@ -486,11 +486,124 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     );
     app.focus = MainFocus::Devices;
     press(&mut app, KeyCode::Enter);
-    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus, MainFocus::Actions);
     assert_eq!(app.actions()[app.action_index].id, ActionId::Flash);
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
     assert!(app.take_worker_request().is_none());
+}
+
+#[test]
+fn terminal_survives_helper_exit() {
+    use super::super::{TerminalModes, Worker, finish_worker, run_loop};
+    use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+    use std::io;
+
+    if std::env::var_os("RAVEN_TEST_PTY_CHILD").is_none() {
+        let output = std::process::Command::new("python3")
+            .args(["-c", include_str!("terminal_ut.py")])
+            .arg(std::env::current_exe().unwrap())
+            .arg("tui::app::tests::terminal_survives_helper_exit")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let device = Device::synthetic("testcard", "Simulated", "Reader", 16 << 30, &[]);
+    if std::env::var_os("RAVEN_TEST_CONFIRM_CHILD").is_some() {
+        let answer = crate::device_session::confirm(&device).unwrap();
+        if answer.is_none() {
+            std::process::exit(2);
+        }
+        assert_eq!(answer.as_deref(), Some("/dev/testcard"));
+        return;
+    }
+    let shell = tcgetattr(io::stdin()).unwrap();
+    let mut terminal = ratatui::try_init().unwrap();
+    let modes = TerminalModes {
+        shell,
+        dashboard: tcgetattr(io::stdin()).unwrap(),
+    };
+    let answer = modes
+        .handoff(&mut terminal, || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tui::app::tests::terminal_survives_helper_exit",
+                    "--nocapture",
+                ])
+                .env("RAVEN_TEST_CONFIRM_CHILD", "1")
+                .status()
+                .unwrap()
+        })
+        .unwrap();
+    if answer.code() == Some(2) {
+        ratatui::restore();
+        return;
+    }
+    assert!(answer.success());
+    let mut app = base_app();
+    app.take_discovery_request();
+    let image = PathBuf::from("synthetic.img");
+    app.begin_deploy(DeployRequest {
+        image: image.clone(),
+        overlays: vec![],
+        output: None,
+        flash: true,
+        device: Some(device),
+    });
+    // Consume the request here: this test must never run the transfer pipeline.
+    assert!(app.take_worker_request().is_some());
+    let reset = modes.shell.clone();
+    let worker = Worker {
+        receiver: std::sync::mpsc::channel().1,
+        cancel: Arc::new(AtomicBool::new(false)),
+        owns_session: true,
+        handle: Some(std::thread::spawn(move || {
+            tcsetattr(io::stdin(), OptionalActions::Now, &reset).unwrap();
+        })),
+    };
+    finish_worker(worker, &modes).unwrap();
+    app.finish_deploy(Ok(DeployResult {
+        image_path: image,
+        composed: None,
+        flashed: true,
+        image_sha256: "a".repeat(64),
+        image_size: 512,
+        overlay_operations: 0,
+    }));
+    run_loop(&mut terminal, &mut app, &modes).unwrap();
+    ratatui::restore();
+    assert!(app.should_quit);
+}
+
+#[test]
+fn retain_only_the_same_explicit_destination_across_image_selection() {
+    let fixture = workspace(183, true);
+    let mut app = base_app();
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    let other = Device::synthetic("sdd", "Generic", "Reader", 16 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
+    assert!(app.selected_device.is_none());
+    app.focus = MainFocus::Devices;
+    press(&mut app, KeyCode::Enter);
+    app.select_image(fixture.fixture.image.clone());
+    app.set_devices(vec![other, card.clone()], None);
+    assert_eq!(app.selected_device, Some(1));
+    assert_eq!(app.device_highlight, 1);
+    let mut replacement = card.clone();
+    replacement.disk_seq += 1;
+    app.set_devices(vec![replacement], None);
+    assert!(app.selected_device.is_none());
+    app.set_devices(vec![card.clone()], None);
+    app.selected_device = Some(0);
+    app.set_devices(vec![card.clone(), card], None);
+    assert!(app.selected_device.is_none());
 }
 
 #[test]

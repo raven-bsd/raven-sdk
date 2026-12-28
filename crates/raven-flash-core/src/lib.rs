@@ -84,6 +84,18 @@ impl PartialEq for Device {
 impl Eq for Device {}
 
 impl Device {
+    /// Retain explicit user intent only across identical discovery snapshots.
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self == other
+            && self.vendor == other.vendor
+            && self.model == other.model
+            && self.transport == other.transport
+            && self.mounted == other.mounted
+            && self.partitions == other.partitions
+            && self.card == other.card
+            && self.authorized_identity == other.authorized_identity
+    }
+
     /// Full device fingerprint returned by a separate privileged probe, if required.
     pub fn authorized_identity(&self) -> Option<&str> {
         self.authorized_identity.as_deref()

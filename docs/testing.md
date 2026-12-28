@@ -13,6 +13,11 @@ Unit tests live in separate `<name>_ut.rs` files next to their modules. No test
 discovers live storage devices or opens physical devices. Synthetic devices are
 used everywhere, including TUI tests.
 
+The terminal regression test uses Python 3's standard library to drive a private
+pseudo-terminal. It exercises confirmation in a separate process, simulates a
+helper resetting terminal input on exit, and checks Enter, Esc and shell mode
+restoration. It requires neither sudo nor a card reader.
+
 ## Coverage
 
 - **Migrated flasher safety regressions** (`raven-flash-core/src/linux_ut.rs`)

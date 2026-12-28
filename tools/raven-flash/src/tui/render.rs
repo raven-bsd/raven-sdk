@@ -145,7 +145,14 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
             let profile = info.profile.as_deref().unwrap_or("profile unknown");
             if app.direct_custom() {
                 lines.push((
-                    "Flash as-is  Overlays included. Select a card, then choose Flash.".into(),
+                    if let Some(device) = app.selected_device.and_then(|i| app.devices.get(i)) {
+                        format!(
+                            "Flash as-is  {} selected. Choose Flash to confirm the exact path.",
+                            device.path
+                        )
+                    } else {
+                        "Flash as-is  Overlays included. Select a card, then choose Flash.".into()
+                    },
                     Style::new().fg(theme.success[1]),
                 ));
             } else {
@@ -1388,7 +1395,11 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                 );
             }
             let saved = *success && app.progress.as_ref().is_some_and(|p| !p.request.flash);
-            let button = if saved { "Use saved image" } else { "Continue" };
+            let button = if saved {
+                "Use saved image"
+            } else {
+                "Enter / Esc: close"
+            };
             if wrapped.len() > visible && inner.width > 35 {
                 put(
                     buf,

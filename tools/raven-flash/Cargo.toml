@@ -23,6 +23,7 @@ raven-overlay = { path = "../../crates/raven-overlay" }
 raven-theme = { workspace = true, features = ["config"] }
 ratatui.workspace = true
 ratatui-glamour.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 unicode-width.workspace = true

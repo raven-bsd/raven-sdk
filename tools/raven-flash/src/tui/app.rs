@@ -399,12 +399,26 @@ impl App {
         self.pending_discovery = Some((self.image_info().map_or(0, |info| info.size), true));
     }
 
-    /// Install discovered devices, clearing any prior selection.
+    /// Keep a user's selection only if the entire snapshot still matches uniquely.
     pub fn set_devices(&mut self, devices: Vec<Device>, note: Option<String>) {
+        let retained = self
+            .selected_device
+            .and_then(|i| self.devices.get(i))
+            .and_then(|old| {
+                let mut matches = devices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.path == old.path);
+                let (index, current) = matches.next()?;
+                (matches.next().is_none() && old.same_snapshot(current)).then_some(index)
+            });
         self.devices = devices;
-        self.selected_device = None;
-        self.device_highlight = 0;
+        self.selected_device = retained;
+        self.device_highlight = retained.unwrap_or(0);
         self.devices_note = note;
+        if retained.is_some() && self.direct_custom() {
+            self.focus_flash();
+        }
     }
 
     /// Select and inspect a base image.
@@ -425,7 +439,6 @@ impl App {
         self.notice = Some(format!("Selected image {}", opened.info.path.display()));
         self.base = Some(opened);
         self.base_error = None;
-        self.selected_device = None;
         self.recompute_plan();
     }
 
@@ -1531,6 +1544,19 @@ impl App {
         }
     }
 
+    fn focus_flash(&mut self) {
+        if let Some(index) = self
+            .actions()
+            .iter()
+            .position(|a| a.id == ActionId::Flash && a.enabled)
+        {
+            self.focus = MainFocus::Actions;
+            self.action_index = index;
+            self.notice =
+                Some("Card selected. Enter to review and confirm the exact device path.".into());
+        }
+    }
+
     fn activate_main(&mut self) {
         match self.focus {
             MainFocus::Image => self.open_browser(BrowserPurpose::Image),
@@ -1552,14 +1578,8 @@ impl App {
                         device.path,
                         device.display_name()
                     ));
-                    if self.direct_custom()
-                        && let Some(index) =
-                            self.actions().iter().position(|a| a.id == ActionId::Flash)
-                    {
-                        self.action_index = index;
-                        self.notice = Some(
-                            "Card selected. Tab to Flash saved image, then Enter to review.".into(),
-                        );
+                    if self.direct_custom() {
+                        self.focus_flash();
                     }
                 }
             }

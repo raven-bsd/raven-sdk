@@ -130,13 +130,13 @@ fn receive_progress(
     Ok(())
 }
 
-fn confirm(device: &Device) -> Result<Option<String>> {
+pub(crate) fn confirm(device: &Device) -> Result<Option<String>> {
     eprintln!(
         "\n{}\nWriting will erase the selected card.",
         device.summary()
     );
-    eprintln!("Type the exact device path, or press Enter or Esc to cancel:");
     terminal::enable_raw_mode()?;
+    eprint!("Type the exact device path, or press Enter or Esc to cancel:\r\n");
     let result = (|| {
         let mut text = String::new();
         loop {
