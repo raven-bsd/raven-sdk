@@ -97,7 +97,9 @@ fn key(code: KeyCode) -> KeyEvent {
 #[test]
 fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
-    let dir = image_dir.path().join("nested-path-".repeat(8));
+    let root = image_dir.path().join("nested-path-".repeat(8));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("examples");
     fs::create_dir(&dir).unwrap();
     let saved = dir.join("ravenbsd-rpi4-0.1-release-custom.img");
     app.output = Some(saved.clone());
@@ -117,6 +119,12 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     )
     .unwrap();
     app.finish_deploy(Ok(result));
+    let mut startup = App::new(false, app.theme);
+    startup.saved_copy = super::super::app::latest_copy(&root);
+    let dashboard = render_app(&startup, 119, 48);
+    assert!(dashboard.contains("Open saved image: ravenbsd-rpi4-0.1-release-custom.img"));
+    assert!(dashboard.contains("/examples"));
+    assert!(dashboard.contains("s: verify and open as-is"));
     let text = render_app(&app, 80, 24);
     assert!(text.contains("Use saved image"));
     assert!(text.contains("No card was written"));

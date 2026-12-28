@@ -105,6 +105,11 @@ Cancellation/interruption never publishes a partial image as successful.
 
 ## TUI controls
 
+When launched without arguments, the dashboard offers the newest SDK copy
+in the current directory or its `examples/` folder. Press **Enter** on
+**Open saved image** to verify it and choose a destination. To use another
+file, choose **Open image (original or customised)**.
+
 After **Save customised image**, the dialog shows the saved filename and full
 location. Press **Enter** to use the verified copy without reapplying overlays.
 **Esc** keeps the original editing session; **s** on the dashboard reopens the

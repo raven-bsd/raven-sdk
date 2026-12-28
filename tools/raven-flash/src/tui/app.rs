@@ -125,6 +125,8 @@ pub struct Browser {
 /// Actions available on the main screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionId {
+    /// Verify and open the locally discovered copy.
+    OpenSaved,
     /// Choose base image.
     ChooseImage,
     /// Add overlay directory.
@@ -358,6 +360,10 @@ impl App {
         let mut app = Self::new(ascii, theme);
         if let Some(image) = image {
             app.select_image(image);
+        } else if overlays.is_empty()
+            && let Ok(dir) = std::env::current_dir()
+        {
+            app.saved_copy = latest_copy(&dir);
         }
         for overlay in overlays {
             app.add_overlay(overlay);
@@ -536,7 +542,9 @@ impl App {
         let current_dir = match purpose {
             BrowserPurpose::Image => self
                 .image_info()
-                .and_then(|info| info.path.parent().map(Path::to_path_buf))
+                .map(|info| &info.path)
+                .or_else(|| self.saved_copy.as_ref().map(|(path, _)| path))
+                .and_then(|path| path.parent().map(Path::to_path_buf))
                 .filter(|path| path.is_dir())
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("/")),
@@ -735,10 +743,10 @@ impl App {
         } else {
             "browse added, replaced, unchanged, conflicting and invalid entries".into()
         };
-        vec![
+        let mut actions = vec![
             ActionItem {
                 id: ActionId::ChooseImage,
-                label: "Choose base image...".into(),
+                label: "Open image (original or customised)...".into(),
                 enabled: true,
                 hint: "browse directories and select a RavenBSD image".into(),
             },
@@ -820,7 +828,25 @@ impl App {
                 enabled: true,
                 hint: "quit when no write is in progress".into(),
             },
-        ]
+        ];
+        if self.base.is_none()
+            && self.overlays.is_empty()
+            && let Some((path, _)) = &self.saved_copy
+        {
+            actions.insert(
+                0,
+                ActionItem {
+                    id: ActionId::OpenSaved,
+                    label: format!(
+                        "Open saved image: {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    enabled: true,
+                    hint: "verify and use as-is".into(),
+                },
+            );
+        }
+        actions
     }
 
     fn select_action(&mut self, index: usize) {
@@ -833,6 +859,7 @@ impl App {
             return;
         }
         match action.id {
+            ActionId::OpenSaved => self.use_saved_copy(),
             ActionId::ChooseImage => self.open_browser(BrowserPurpose::Image),
             ActionId::AddOverlay => self.open_browser(BrowserPurpose::Overlay),
             ActionId::RemoveOverlay => {
@@ -1150,7 +1177,12 @@ impl App {
             Some(opened) => {
                 lines.extend(crate::cli::inspection_lines(opened, true));
             }
-            None => lines.push("No base image selected.".into()),
+            None => {
+                lines.push("No image selected.".into());
+                if let Some((path, _)) = &self.saved_copy {
+                    lines.push(format!("Saved image: {}", path.display()));
+                }
+            }
         }
         if let Some(error) = &self.base_error {
             lines.push(format!("Base image error: {error}"));
@@ -1655,24 +1687,43 @@ impl App {
 
 // A browser badge is a hint only. Opening the image checks both sidecars
 // against its actual bytes before any deployment action becomes available.
-fn custom_manifest_hint(path: &Path) -> bool {
+fn custom_manifest_hint(path: &Path) -> Option<String> {
     use std::io::Read;
     if path.extension().is_none_or(|ext| ext != "img") {
-        return false;
+        return None;
     }
     let manifest = path.with_extension("manifest.json");
     if !fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() <= 65536) {
-        return false;
+        return None;
     }
-    let Ok(file) = fs::File::open(manifest) else {
-        return false;
-    };
-    let Ok(data) = serde_json::from_reader::<_, serde_json::Value>(file.take(65537)) else {
-        return false;
-    };
-    data["kind"] == "raven-sdk-composed-image"
+    let file = fs::File::open(manifest).ok()?;
+    let data = serde_json::from_reader::<_, serde_json::Value>(file.take(65537)).ok()?;
+    let digest = data["sha256"].as_str()?;
+    (data["kind"] == "raven-sdk-composed-image"
         && data["developer_modified"] == true
-        && data["image_name"].as_str() == path.file_name().and_then(|name| name.to_str())
+        && data["image_name"].as_str()? == path.file_name()?.to_str()?
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| digest.to_owned())
+}
+
+pub(super) fn latest_copy(dir: &Path) -> Option<(PathBuf, String)> {
+    [dir.to_owned(), dir.join("examples")]
+        .into_iter()
+        .filter(|root| fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()))
+        .filter_map(|root| fs::read_dir(root).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let digest = custom_manifest_hint(&path)?;
+            Some((entry.metadata().ok()?.modified().ok()?, path, digest))
+        })
+        .max()
+        .map(|(_, path, digest)| (path, digest))
 }
 
 fn refresh_browser_entries(browser: &mut Browser) {
@@ -1740,7 +1791,7 @@ fn refresh_browser_entries(browser: &mut Browser) {
     files.sort_by_key(|entry| entry.name.to_lowercase());
     if browser.purpose == BrowserPurpose::Image {
         for entry in &mut files {
-            if custom_manifest_hint(&entry.path) {
+            if custom_manifest_hint(&entry.path).is_some() {
                 entry.name = format!("[Custom] {}", entry.name);
             }
         }

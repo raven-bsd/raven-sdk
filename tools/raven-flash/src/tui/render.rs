@@ -188,16 +188,34 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
             lines.push((format!("Verification {status}"), Style::new().fg(color)));
         }
         None => {
-            let message = app
-                .base_error
-                .clone()
-                .unwrap_or_else(|| "No base image selected — choose a RavenBSD image".into());
-            let color = if app.base_error.is_some() {
-                theme.error[1]
+            if let Some(error) = &app.base_error {
+                lines.push((error.clone(), Style::new().fg(theme.error[1])));
+            } else if let Some((path, _)) = &app.saved_copy {
+                let folder = path.parent().unwrap_or(path).display().to_string();
+                lines.push((
+                    format!(
+                        "Saved image  {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    Style::new().fg(theme.highlight),
+                ));
+                lines.push((
+                    format!(
+                        "Folder       {}",
+                        path_tail(&folder, content.width.saturating_sub(13))
+                    ),
+                    Style::new().fg(theme.fg),
+                ));
+                lines.push((
+                    "s: verify and open as-is   v: full path   No overlays needed.".into(),
+                    Style::new().fg(theme.fg),
+                ));
             } else {
-                theme.muted
-            };
-            lines.push((format!("Base image   {message}"), Style::new().fg(color)));
+                lines.push((
+                    "Open an original or saved .img file. Look for [Custom] in the browser.".into(),
+                    Style::new().fg(theme.fg),
+                ));
+            }
         }
     }
     draw_plain_lines(buf, content, &lines, 0);
@@ -334,7 +352,7 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
                 if app.direct_custom() {
                     "Already included in the saved image.".into()
                 } else {
-                    "(none — add an overlay directory)".into()
+                    "Optional: add a directory to customise an image.".into()
                 },
                 Style::new().fg(theme.muted),
             )],
@@ -382,7 +400,9 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
         Style::new().fg(theme.fg)
     };
     fill_row(buf, content, content.y, style);
-    let text = if app.direct_custom() {
+    let text = if app.base.is_none() {
+        "No output needed to flash an existing image.".into()
+    } else if app.direct_custom() {
         "Direct flash · no new image required".to_owned()
     } else {
         let path = app
@@ -466,7 +486,7 @@ fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
                     if app.direct_custom() {
                         "Flash the verified copy without reapplying overlays.".into()
                     } else {
-                        "Add an overlay directory to preview filesystem changes.".into()
+                        "Overlays are optional for a saved image.".into()
                     },
                     Style::new().fg(theme.muted),
                 ));
@@ -627,7 +647,7 @@ fn render_browser(buf: &mut Buffer, body: Rect, app: &App) {
         return;
     };
     let purpose = match browser.purpose {
-        BrowserPurpose::Image => "select base image",
+        BrowserPurpose::Image => "open original or customised image",
         BrowserPurpose::Overlay => "select overlay directory",
     };
     let header = Rect {

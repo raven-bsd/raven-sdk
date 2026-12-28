@@ -398,6 +398,14 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     let saved = request.output.clone().unwrap();
     let result =
         raven_flash_core::run_deploy(&request, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let mut restarted = base_app();
+    restarted.saved_copy = latest_copy(saved.parent().unwrap());
+    assert_eq!(restarted.actions()[0].id, ActionId::OpenSaved);
+    press(&mut restarted, KeyCode::Enter);
+    assert!(restarted.direct_custom());
+    assert_eq!(restarted.image_info().unwrap().path, saved);
+    assert!(restarted.selected_device.is_none());
+    assert!(restarted.take_worker_request().is_none());
     app.finish_deploy(Ok(result));
     let lines = app.last_result.as_ref().unwrap();
     assert!(lines.contains(saved.to_str().unwrap()));
