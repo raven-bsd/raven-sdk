@@ -18,7 +18,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{ActionId, App, ControlId};
 use super::render::{
-    compact_size, draw_plain_lines, fill_row, inset, path_tail, put, section_rule, shorten_suffix,
+    compact_size, draw_plain_lines, fill_row, inset, path_tail, put, sanitize_controls,
+    section_rule, shorten_suffix,
 };
 
 pub(super) fn render(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
@@ -246,7 +247,7 @@ fn render_customise_overlays(buf: &mut Buffer, area: Rect, app: &App) {
                     .map(|change| change.size)
                     .sum()
             });
-            let path = overlay.display().to_string();
+            let path = sanitize_controls(&overlay.display().to_string());
             vec![
                 (index + 1).to_string(),
                 path_tail(&path, list_area.width.saturating_sub(18)),

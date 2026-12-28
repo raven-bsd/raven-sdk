@@ -163,7 +163,7 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     assert!(dashboard.contains("/examples"));
     assert!(dashboard.contains("s: verify and open latest saved copy"));
     let text = render_app(&app, 80, 24);
-    assert!(text.contains("Enter / Esc: close"));
+    assert!(text.contains("[ Done ]"));
     assert!(text.contains("No card was written"));
     assert!(text.contains("ravenbsd-rpi4-0.1-release-custom.img"));
     assert!(!text.contains("Remove the card"));
@@ -459,6 +459,65 @@ fn progress_elapsed_time_advances_deterministically() {
 }
 
 #[test]
+fn contextual_help_sanitizes_controls_and_bounds_scrolling() {
+    let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.set_devices(
+        vec![Device::synthetic(
+            "sdc",
+            "Evil\u{1b}[31mVendor",
+            "Model\nInjected",
+            16 << 30,
+            &[],
+        )],
+        None,
+    );
+    for (w, h) in [(80, 24), (120, 40), (20, 8), (10, 4)] {
+        let text = render_app(&app, w, h);
+        assert!(!text.contains('\u{1b}'));
+        assert_eq!(text.lines().count(), usize::from(h));
+    }
+    let text = render_app(&app, 80, 24);
+    assert!(text.contains("Tab focus"));
+    assert!(text.contains("i details"));
+    assert!(text.contains("F1 help"));
+    assert!(!text.contains("r refresh"));
+
+    app.on_key(key(KeyCode::F(1)));
+    let help = render_app(&app, 80, 24);
+    assert!(help.contains("Flash tab"));
+    assert!(!help.contains("Actions list"));
+    assert!(!help.contains("Refresh and unmount"));
+    for _ in 0..30 {
+        app.on_key(key(KeyCode::PageDown));
+    }
+    let help = render_app(&app, 80, 24);
+    assert!(help.contains("exact displayed device path"));
+    assert!(!help.contains("Actions list"));
+    assert!(!help.contains("Refresh and unmount"));
+    app.on_key(key(KeyCode::Esc));
+    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::F(1)));
+    let help = render_app(&app, 80, 24);
+    assert!(help.contains("Customise tab"));
+    app.on_key(key(KeyCode::Esc));
+
+    // Long errors scroll only within the bound of actual result content.
+    app.set_focus(ControlId::Save);
+    app.on_key(key(KeyCode::Enter));
+    let long_error = format!("error {}", "detailed path ".repeat(80));
+    app.finish_deploy(Err(long_error));
+    for _ in 0..200 {
+        app.on_key(key(KeyCode::PageDown));
+    }
+    assert!(app.result_scroll <= 200);
+    let result = render_app(&app, 80, 24);
+    assert!(result.contains("Deployment failed"));
+    assert!(result.contains("[ Done ]"));
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
 fn quit_modal_matches_rtop_yes_no_buttons() {
     let (_image_dir, _overlay_dir, mut app) = app_with_plan(true);
     app.on_key(key(KeyCode::Char('q')));
@@ -572,8 +631,9 @@ fn browser_preview_progress_and_modals_render_required_content() {
         overlay_operations: 2,
     }));
     let text = render_app(&app, 110, 36);
-    assert!(text.contains("Deployment complete"));
+    assert!(text.contains("Image successfully written and verified"));
     assert!(text.contains("All writes flushed"));
+    assert!(text.contains("You may safely remove the card."));
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.screen, Screen::Main);
 

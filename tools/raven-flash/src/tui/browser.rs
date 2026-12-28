@@ -19,7 +19,9 @@ use ratatui_glamour::{
 use raven_flash_core::human_bytes;
 
 use super::app::{App, BrowserEntry, BrowserKind, BrowserPurpose};
-use super::render::{path_tail, put, render_ascii_gradient_panel, shorten_suffix};
+use super::render::{
+    path_tail, put, render_ascii_gradient_panel, sanitize_controls, shorten_suffix,
+};
 
 struct BrowserItem {
     name: String,
@@ -100,8 +102,8 @@ impl ItemDelegate for BrowserDelegate {
 
 fn item_from_entry(entry: &BrowserEntry) -> BrowserItem {
     BrowserItem {
-        name: entry.name.clone(),
-        detail: entry.detail.clone(),
+        name: sanitize_controls(&entry.name),
+        detail: sanitize_controls(&entry.detail),
         size: entry.size,
         kind: entry.kind,
     }

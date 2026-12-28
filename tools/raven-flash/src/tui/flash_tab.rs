@@ -21,7 +21,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{ActionId, App, ControlId};
 use super::render::{
-    decimal_gb, fill_row, glyph, inset, path_tail, put, section_rule, shorten_suffix,
+    decimal_gb, fill_row, glyph, inset, path_tail, put, sanitize_controls, section_rule,
+    shorten_suffix,
 };
 
 pub(super) fn render(buf: &mut Buffer, area: Rect, action: Option<Rect>, app: &App) {
@@ -359,10 +360,10 @@ fn render_destinations(buf: &mut Buffer, area: Rect, app: &App) {
             "Ready"
         };
         rows.push(vec![
-            format!("{marker} {}", device.path),
-            device.display_name(),
+            sanitize_controls(&format!("{marker} {}", device.path)),
+            sanitize_controls(&device.display_name()),
             decimal_gb(device.capacity),
-            contents,
+            sanitize_controls(&contents),
             status.to_owned(),
         ]);
     }

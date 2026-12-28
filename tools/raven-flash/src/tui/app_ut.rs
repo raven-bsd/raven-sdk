@@ -684,46 +684,43 @@ fn progress_tracks_stages_cancellation_and_persistent_results() {
     let result =
         raven_flash_core::run_deploy(&save_request, &AtomicBool::new(false), &mut |_| {}).unwrap();
     writing_app.finish_deploy(Ok(result));
-    let Some(Modal::Result { success, title, .. }) = writing_app.modal.clone() else {
-        panic!("result modal");
+    let Some(result_state) = writing_app.result.clone() else {
+        panic!("result screen");
     };
-    assert!(success);
-    assert_eq!(title, "Image saved");
+    assert!(result_state.success);
+    assert_eq!(result_state.title, "Image saved");
+    assert!(!result_state.safe_removal);
+    assert_eq!(writing_app.screen, Screen::Result);
     // Arbitrary keys must not dismiss completion.
     press(&mut writing_app, KeyCode::Char('x'));
-    assert!(matches!(
-        writing_app.modal,
-        Some(Modal::Result { success: true, .. })
-    ));
+    assert!(writing_app.result.is_some());
     press(&mut writing_app, KeyCode::Enter);
-    assert!(writing_app.modal.is_none());
+    assert!(writing_app.result.is_none());
     assert_eq!(writing_app.screen, Screen::Main);
     assert!(writing_app.progress.is_none());
 
     let (_, mut failed) = ready_app(true);
     activate_action(&mut failed, ActionId::Save);
     failed.finish_deploy(Err("disk exploded".into()));
-    let Some(Modal::Result { success, lines, .. }) = failed.modal.clone() else {
-        panic!("failure modal");
+    let Some(result_state) = failed.result.clone() else {
+        panic!("failure result screen");
     };
-    assert!(!success);
-    assert!(lines.join("\n").contains("disk exploded"));
+    assert!(!result_state.success);
+    assert!(result_state.lines.join("\n").contains("disk exploded"));
     press(&mut failed, KeyCode::Char('x'));
-    assert!(matches!(
-        failed.modal,
-        Some(Modal::Result { success: false, .. })
-    ));
+    assert!(failed.result.is_some());
     press(&mut failed, KeyCode::Esc);
-    assert!(failed.modal.is_none());
+    assert!(failed.result.is_none());
     assert_eq!(failed.screen, Screen::Main);
 
     let (_, mut cancelled) = ready_app(true);
     activate_action(&mut cancelled, ActionId::Save);
     cancelled.finish_deploy(Err("cancelled".into()));
-    let Some(Modal::Result { title, .. }) = cancelled.modal.clone() else {
-        panic!("cancel modal");
+    let Some(result_state) = cancelled.result.clone() else {
+        panic!("cancel result screen");
     };
-    assert_eq!(title, "Cancelled");
+    assert_eq!(result_state.title, "Cancelled");
+    assert!(!result_state.safe_removal);
 }
 
 #[test]
@@ -1116,22 +1113,156 @@ fn failed_published_copy_verification_preserves_editing_state() {
         raven_flash_core::run_deploy(&request, &AtomicBool::new(false), &mut |_| {}).unwrap();
     result.image_sha256 = "0".repeat(64);
     app.finish_deploy(Ok(result));
-    let Some(Modal::Result {
-        success,
-        title,
-        lines,
-    }) = app.modal.clone()
-    else {
-        panic!("verification failure modal");
+    let Some(result_state) = app.result.clone() else {
+        panic!("verification failure result screen");
     };
-    assert!(!success);
-    assert!(title.contains("verification failed"));
-    assert!(lines.join("\n").contains("No incomplete output"));
+    assert!(!result_state.success);
+    assert!(result_state.title.contains("verification failed"));
+    assert!(
+        result_state
+            .lines
+            .join("\n")
+            .contains("No incomplete output")
+    );
+    assert!(!result_state.safe_removal);
     assert_eq!(app.image_info().unwrap().path, original);
     assert_eq!(app.draft.overlays.len(), 1);
     assert!(app.draft.output.is_some());
     assert_eq!(workspace.fixture.image, original);
     assert!(app.saved_copy.is_none());
+}
+
+#[test]
+fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    let _ = app.take_discovery_request();
+    app.select_image(workspace.fixture.image.clone());
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    app.set_focus(ControlId::Flash);
+    let result = DeployResult {
+        image_path: workspace.fixture.image.clone(),
+        composed: None,
+        flashed: true,
+        image_sha256: "a".repeat(64),
+        image_size: 1024,
+        overlay_operations: 0,
+    };
+    app.begin_deploy(DeployRequest {
+        image: workspace.fixture.image.clone(),
+        overlays: Vec::new(),
+        output: None,
+        flash: true,
+        device: Some(card.clone()),
+    });
+    let _ = app.take_worker_request();
+    app.progress.as_mut().unwrap().elapsed_seconds = 42.0;
+    app.finish_deploy(Ok(result));
+    let state = app.result.clone().unwrap();
+    assert!(state.success && state.safe_removal && state.flashed);
+    assert_eq!(state.bytes, 1024);
+    assert_eq!(state.sha256, "a".repeat(64));
+    assert_eq!(app.screen, Screen::Result);
+    assert!(app.selected_device.is_none());
+    assert!(app.devices.is_empty());
+    assert_eq!(app.result_choice, ResultChoice::Done);
+    assert!(app.take_worker_request().is_none());
+
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.result_choice, ResultChoice::FlashAnother);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::DeviceList);
+    assert!(app.selected_device.is_none());
+    assert_eq!(
+        app.image_info().unwrap().path,
+        workspace.fixture.image,
+        "Flash another keeps the verified image"
+    );
+    assert!(app.take_worker_request().is_none());
+    app.set_devices(vec![card.clone(), card.clone()], None);
+    assert!(app.selected_device.is_none(), "fresh selection is required");
+
+    // A second result defaults to Done; q quits directly from the result screen.
+    app.begin_deploy(DeployRequest {
+        image: workspace.fixture.image.clone(),
+        overlays: Vec::new(),
+        output: None,
+        flash: true,
+        device: Some(card.clone()),
+    });
+    let _ = app.take_worker_request();
+    app.finish_deploy(Ok(DeployResult {
+        image_path: workspace.fixture.image.clone(),
+        composed: None,
+        flashed: true,
+        image_sha256: "a".repeat(64),
+        image_size: 1024,
+        overlay_operations: 0,
+    }));
+    assert_eq!(app.result_choice, ResultChoice::Done);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Main);
+
+    app.begin_deploy(DeployRequest {
+        image: workspace.fixture.image.clone(),
+        overlays: Vec::new(),
+        output: None,
+        flash: true,
+        device: Some(card.clone()),
+    });
+    let _ = app.take_worker_request();
+    app.finish_deploy(Ok(DeployResult {
+        image_path: workspace.fixture.image.clone(),
+        composed: None,
+        flashed: true,
+        image_sha256: "a".repeat(64),
+        image_size: 1024,
+        overlay_operations: 0,
+    }));
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.should_quit);
+
+    // Failed and cancelled physical operations never show safe removal.
+    let mut failed = base_app();
+    let _ = failed.take_discovery_request();
+    failed.begin_deploy(DeployRequest {
+        image: workspace.fixture.image.clone(),
+        overlays: Vec::new(),
+        output: None,
+        flash: true,
+        device: Some(card.clone()),
+    });
+    let _ = failed.take_worker_request();
+    failed.finish_deploy(Err("write failed".into()));
+    assert!(!failed.result.as_ref().unwrap().safe_removal);
+    assert!(
+        failed
+            .result
+            .as_ref()
+            .unwrap()
+            .lines
+            .join("\n")
+            .contains("incomplete")
+    );
+    let mut cancelled = base_app();
+    let _ = cancelled.take_discovery_request();
+    cancelled.begin_deploy(DeployRequest {
+        image: workspace.fixture.image.clone(),
+        overlays: Vec::new(),
+        output: None,
+        flash: true,
+        device: Some(card),
+    });
+    let _ = cancelled.take_worker_request();
+    cancelled.finish_deploy(Err("cancelled before write".into()));
+    let state = cancelled.result.as_ref().unwrap();
+    assert!(!state.safe_removal);
+    assert!(state.lines.join("\n").contains("was not modified"));
 }
 
 #[test]

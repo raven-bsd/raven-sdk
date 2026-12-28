@@ -52,24 +52,53 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     if body.width < 18 || body.height < 3 {
         return;
     }
-    let is_main = matches!(app.screen, Screen::Main | Screen::Browser);
-    let layout = chrome::WindowLayout::new(canvas, body, is_main, is_main);
+    let show_tabs = matches!(app.screen, Screen::Main | Screen::Browser);
+    let show_action = matches!(app.screen, Screen::Main | Screen::Browser | Screen::Result);
+    let layout = chrome::WindowLayout::new(canvas, body, show_tabs, show_action);
     if let Some(tabs) = layout.tabs {
         chrome::render_tab_strip(buf, tabs, app);
     }
     let hints = match app.screen {
-        Screen::Main if app.saved_copy.is_some() && !app.direct_custom() => {
-            " s use saved image  Tab focus  ←→ tabs  Enter activate  i details  F1 help  q quit "
-                .to_owned()
-        }
-        Screen::Main => {
-            " q quit  Tab focus  ←→ tabs  ↑↓ select  Enter activate  i details  F1 help ".to_owned()
-        }
+        Screen::Main => match app.tab {
+            super::app::Tab::Flash if app.saved_copy.is_some() && !app.direct_custom() => {
+                " s use saved copy  Tab focus  ←→ tabs  ↑↓ select  Enter activate  i details  F1 help  q quit ".to_owned()
+            }
+            super::app::Tab::Flash => {
+                " Tab focus  ←→ tabs  ↑↓ select  Enter activate  i details  F1 help  q quit ".to_owned()
+            }
+            super::app::Tab::Customise => {
+                " Tab focus  ←→ tabs  Enter activate  i details  F1 help  q quit ".to_owned()
+            }
+        },
         Screen::Browser => {
-            " Enter open/select  ← parent  p path  r refresh  Esc back  F1 help ".to_owned()
+            " Enter open/select  ← parent  ~ home  p path  Esc cancel  F1 help ".to_owned()
         }
         Screen::Preview => " ↑↓ browse  Esc back  F1 help  v diagnostics ".to_owned(),
-        Screen::Progress => " Esc cancel before writing  F1 help  v diagnostics ".to_owned(),
+        Screen::Progress => {
+            let cancellable = app.progress.as_ref().is_some_and(|progress| {
+                matches!(
+                    progress.stage,
+                    raven_flash_core::Stage::PreparingImage
+                        | raven_flash_core::Stage::ApplyingOverlay
+                        | raven_flash_core::Stage::VerifyingImage
+                        | raven_flash_core::Stage::Unmounting
+                        | raven_flash_core::Stage::Revalidating
+                )
+            });
+            if cancellable {
+                " Esc cancel before writing  F1 help  v diagnostics ".to_owned()
+            } else {
+                " Writing and verification cannot be cancelled  F1 help  v diagnostics ".to_owned()
+            }
+        }
+        Screen::Result => match app.result_choice {
+            super::app::ResultChoice::FlashAnother => {
+                " ↑↓ scroll  ←→ choose  Enter Flash another  Esc Done  q quit ".to_owned()
+            }
+            super::app::ResultChoice::Done => {
+                " ↑↓ scroll  ←→ choose  Enter Done  Esc Back  q quit ".to_owned()
+            }
+        },
     };
     put(
         buf,
@@ -92,6 +121,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         }
         Screen::Preview => render_preview(buf, body, app),
         Screen::Progress => super::progress::render(buf, body, app),
+        Screen::Result => super::result::render(buf, body, action, app),
     }
     if let Some(modal) = &app.modal {
         render_modal(buf, canvas, app, modal);
@@ -210,6 +240,7 @@ fn render_preview(buf: &mut Buffer, body: Rect, app: &App) {
             .unwrap_or_else(|| match selected.kind {
                 ChangeKind::Added => "new entry".into(),
                 ChangeKind::Replaced => "replaces existing entry".into(),
+                ChangeKind::Deleted => "removed from the new image".into(),
                 ChangeKind::Unchanged => "already identical in base image".into(),
                 ChangeKind::Conflicting => "conflict blocks composition".into(),
                 ChangeKind::Invalid => "invalid entry blocks composition".into(),
@@ -300,44 +331,83 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
         Modal::Help { scroll } => {
             let mut lines = vec![
                 "Global".into(),
-                "  Tab / Shift-Tab   move focus between sections".into(),
-                "  Arrow keys        navigate lists and cards".into(),
-                "  Enter             activate selection / open".into(),
-                "  Esc               back, cancel or dismiss".into(),
-                "  F1                this help".into(),
-                "  v                 detailed diagnostics".into(),
-                "  s                 use the last saved copy without reapplying overlays".into(),
-                "  r                 refresh and unmount selected/sole SD card; in browser: reload directory".into(),
-                "  q                 quit when no write is active".into(),
+                "  Left / Right     switch Flash and Customise tabs outside editors".into(),
+                "  Tab / Shift-Tab  move focus between visible controls".into(),
+                "  Arrow keys       navigate lists, cards and scrollable details".into(),
+                "  Enter            activate the focused control or confirm".into(),
+                "  Esc              back, cancel, dismiss or Done".into(),
+                "  F1               this contextual help".into(),
+                "  i                image or focused card details".into(),
+                "  v                detailed diagnostics".into(),
+                "  s                verify and open the latest saved copy as-is".into(),
+                "  q                quit when no write is active".into(),
                 String::new(),
-                "Main screen".into(),
-                "  Image / Overlays / Output / Devices / Actions are reached with Tab.".into(),
-                "  Press Enter on Devices to select a card; choose Flash to confirm it.".into(),
-                "  Overlays apply in list order; later overlays override earlier ones.".into(),
-                "  Removal and reordering are available from the Actions list.".into(),
-                String::new(),
-                "Filesystem browser".into(),
-                "  Enter opens a directory or selects a file / [ Use this directory ].".into(),
-                "  Left or Backspace goes to the parent; p enters a direct path.".into(),
-                "  r re-reads only the opened directory; nothing is scanned automatically.".into(),
-                String::new(),
-                "Preview".into(),
-                "  + added   ~ replaced   = unchanged   ! conflicting   x invalid".into(),
-                "  Up/Down browse entries; the selected entry's reason is shown below.".into(),
-                String::new(),
-                "Deployment".into(),
-                "  Type the exact device path shown, then press Enter; empty Enter cancels.".into(),
-                "  Esc cancels before writing starts; writes and read-back cannot be interrupted."
-                    .into(),
-                "  Cancellation of composition removes the temporary output.".into(),
             ];
-            if !app.draft.overlays.is_empty() {
-                lines.push(String::new());
-                lines.push("Output".into());
-                lines.push(
-                    "  Empty output path composes a temporary image for flashing only.".into(),
-                );
+            match app.screen {
+                Screen::Browser => {
+                    lines.push("Browser popup".into());
+                    lines
+                        .push("  Enter opens a directory or selects an image/output entry.".into());
+                    lines.push("  Left or Backspace goes to the parent; ~ opens home.".into());
+                    lines.push("  p edits a direct path; Ctrl+U clears it; Esc cancels.".into());
+                    lines.push(
+                        "  Browsing is read-only and never authorizes or scans devices.".into(),
+                    );
+                }
+                Screen::Preview => {
+                    lines.push("Filesystem changes".into());
+                    lines.push(
+                        "  + added   ~ replaced   = unchanged   ! conflicting   x invalid".into(),
+                    );
+                    lines.push("  Up/Down browse entries; Esc returns to Customise.".into());
+                }
+                Screen::Progress => {
+                    lines.push("Deployment".into());
+                    lines.push(
+                        "  Shows measured synchronized bytes, rate, ETA and elapsed time.".into(),
+                    );
+                    lines.push("  Esc cancels only before writing starts.".into());
+                    lines.push("  Writing, flushing and read-back cannot be interrupted.".into());
+                }
+                Screen::Result => {
+                    lines.push("Result".into());
+                    lines.push("  Left/Right choose Flash another or Done where available.".into());
+                    lines.push("  Enter activates the choice; Esc chooses Done; q quits.".into());
+                    lines.push(
+                        "  Safe removal appears only after verified read-back and release.".into(),
+                    );
+                }
+                Screen::Main => match app.tab {
+                    super::app::Tab::Flash => {
+                        lines.push("Flash tab".into());
+                        lines.push(
+                            "  Image and Destination are reached with Tab or Shift-Tab.".into(),
+                        );
+                        lines.push("  Enter on Destination explicitly selects one card and moves to Flash.".into());
+                        lines.push("  Highlighting alone never selects or flashes a card.".into());
+                        lines.push("  Flash uses the verified loaded image as-is; unsaved edits stay separate.".into());
+                    }
+                    super::app::Tab::Customise => {
+                        lines.push("Customise tab".into());
+                        lines.push("  Ordered overlays: Add, Remove, Move up and Move down via Tab + Enter.".into());
+                        lines.push(
+                            "  Later overlays override earlier entries; Preview opens the diff."
+                                .into(),
+                        );
+                        lines.push(
+                            "  Save composes and verifies a new non-colliding output copy.".into(),
+                        );
+                    }
+                },
             }
+            lines.push(String::new());
+            lines.push("Confirmation".into());
+            lines.push("  Helper requires the exact displayed device path.".into());
+            lines.push("  Empty Enter or Escape cancels; wrong paths stay in the dialog.".into());
+            lines.push(
+                "  The destination is rechecked before writing; read-back verifies every byte."
+                    .into(),
+            );
             render_scrolling_modal(
                 buf,
                 app,
@@ -347,8 +417,8 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                     title: "Help",
                     lines: &lines,
                     button: "Close",
-                    desired_width: 78,
-                    desired_height: 22,
+                    desired_width: 80,
+                    desired_height: 24,
                 },
             );
         }
@@ -855,6 +925,7 @@ fn render_title(buf: &mut Buffer, area: Rect, app: &App) {
         Screen::Browser => "browse".into(),
         Screen::Preview => "preview".into(),
         Screen::Progress => "deploy".into(),
+        Screen::Result => "complete".into(),
     };
     let context = shorten_suffix(&context, usize::from(area.width.saturating_sub(16)).max(4));
     let mut segments = vec![
@@ -1026,7 +1097,7 @@ pub(super) fn path_tail(path: &str, width: u16) -> String {
     format!("...{}", &path[start..])
 }
 
-fn wrap_result(lines: &[String], width: usize) -> Vec<String> {
+pub(super) fn wrap_result(lines: &[String], width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for line in lines {
         let mut start = 0;
@@ -1045,11 +1116,19 @@ fn wrap_result(lines: &[String], width: usize) -> Vec<String> {
     rows
 }
 
+pub(super) fn sanitize_controls(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 pub(super) fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, value: &str, style: Style) -> u16 {
     if width == 0 || !buf.area.contains(Position::new(x, y)) {
         return 0;
     }
-    let (end, _) = buf.set_stringn(x, y, value, usize::from(width), style);
+    let clean = sanitize_controls(value);
+    let (end, _) = buf.set_stringn(x, y, &clean, usize::from(width), style);
     end - x
 }
 
@@ -1080,6 +1159,7 @@ fn change_color(kind: ChangeKind, theme: DashboardTheme) -> Color {
     match kind {
         ChangeKind::Added => theme.success[1],
         ChangeKind::Replaced => theme.warning[1],
+        ChangeKind::Deleted => theme.error[1],
         ChangeKind::Unchanged => theme.muted,
         ChangeKind::Conflicting | ChangeKind::Invalid => theme.error[1],
     }

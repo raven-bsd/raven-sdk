@@ -314,7 +314,7 @@ fn draw_meter(buf: &mut Buffer, area: Rect, app: &App, pct: f32, label: &str) {
     );
 }
 
-fn format_duration(seconds: f64) -> String {
+pub(super) fn format_duration(seconds: f64) -> String {
     if !seconds.is_finite() || seconds < 0.0 {
         return "--:--".into();
     }

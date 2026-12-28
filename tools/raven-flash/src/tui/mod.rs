@@ -12,6 +12,7 @@ pub mod flash_tab;
 pub mod history;
 pub mod progress;
 pub mod render;
+pub mod result;
 pub mod theme;
 
 use crate::device_session::Session;

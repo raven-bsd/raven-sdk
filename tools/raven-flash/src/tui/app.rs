@@ -32,6 +32,8 @@ pub enum Screen {
     Preview,
     /// Composition / deployment progress.
     Progress,
+    /// Dedicated deployment result screen.
+    Result,
 }
 
 /// Persistent top-level tab.
@@ -320,6 +322,46 @@ pub struct ProgressState {
     pub elapsed_seconds: f64,
 }
 
+/// Selected action on the dedicated completion screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultChoice {
+    /// Return to the dashboard.
+    Done,
+    /// Keep the verified image and clear the destination.
+    FlashAnother,
+}
+
+/// Dedicated result screen state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultState {
+    /// Whether the operation succeeded.
+    pub success: bool,
+    /// Headline.
+    pub title: String,
+    /// Detail lines.
+    pub lines: Vec<String>,
+    /// Whether this was a physical transfer.
+    pub flashed: bool,
+    /// Safe removal is shown only after verified success and release.
+    pub safe_removal: bool,
+    /// Source image filename.
+    pub image_name: String,
+    /// Source image path.
+    pub image_path: PathBuf,
+    /// Destination summary.
+    pub destination: Option<String>,
+    /// Exact verified bytes.
+    pub bytes: u64,
+    /// Verified digest.
+    pub sha256: String,
+    /// Measured total duration.
+    pub elapsed_seconds: f64,
+    /// Last measured throughput.
+    pub bytes_per_second: f64,
+    /// Applied overlay mutation count.
+    pub overlay_operations: usize,
+}
+
 /// Terminal-independent application state.
 pub struct App {
     /// Current screen.
@@ -388,6 +430,10 @@ pub struct App {
     pub saved_copy: Option<(PathBuf, String)>,
     /// First visible wrapped line of the result dialog.
     pub result_scroll: usize,
+    /// Dedicated result screen state.
+    pub result: Option<ResultState>,
+    /// Selected completion action.
+    pub result_choice: ResultChoice,
 }
 
 fn default_output_for(image: &Path) -> Option<PathBuf> {
@@ -483,6 +529,8 @@ impl App {
             last_result: None,
             saved_copy: None,
             result_scroll: 0,
+            result: None,
+            result_choice: ResultChoice::Done,
         }
     }
 
@@ -1613,17 +1661,21 @@ impl App {
         }
     }
 
-    /// Complete or fail the active deployment; keeps result visible until dismissed.
+    /// Complete or fail the active deployment on a dedicated result screen.
     pub fn finish_deploy(&mut self, result: Result<DeployResult, String>) {
         let Some(progress) = self.progress.as_ref() else {
             return;
         };
         let request = progress.request.clone();
+        let elapsed_seconds = progress.elapsed_seconds;
+        let bytes_per_second = progress.bytes_per_second;
         if request.flash {
             self.set_devices(
                 Vec::new(),
-                Some("Press r to refresh before selecting a card.".into()),
+                Some("Choose a destination card before flashing again.".into()),
             );
+            self.tab = Tab::Flash;
+            self.set_focus(ControlId::DeviceList);
         }
         self.result_scroll = 0;
         match result {
@@ -1697,16 +1749,53 @@ impl App {
                                 "No card was written. The verified copy is selected on the Flash tab."
                                     .into(),
                             );
+                            self.show_result(ResultState {
+                                success: true,
+                                title: "Image saved".into(),
+                                lines,
+                                flashed: false,
+                                safe_removal: false,
+                                image_name: path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string()),
+                                image_path: path,
+                                destination: None,
+                                bytes: result.image_size,
+                                sha256: result.image_sha256.clone(),
+                                elapsed_seconds,
+                                bytes_per_second,
+                                overlay_operations: result.overlay_operations,
+                            });
+                            if let Some(progress) = self.progress.as_mut() {
+                                progress.cancel_requested = false;
+                            }
+                            return;
                         }
                         Err(error) => {
+                            self.tab = Tab::Customise;
+                            self.set_focus(ControlId::Save);
                             lines.push(format!("Published image verification failed: {error}"));
                             lines.push(String::new());
                             lines.push("No incomplete output is published as successful.".into());
-                            self.last_result = Some(lines.join("\n"));
-                            self.modal = Some(Modal::Result {
+                            self.show_result(ResultState {
                                 success: false,
                                 title: "Image save verification failed".into(),
                                 lines,
+                                flashed: false,
+                                safe_removal: false,
+                                image_name: request
+                                    .image
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                image_path: request.image.clone(),
+                                destination: None,
+                                bytes: result.image_size,
+                                sha256: result.image_sha256.clone(),
+                                elapsed_seconds,
+                                bytes_per_second,
+                                overlay_operations: result.overlay_operations,
                             });
                             if let Some(progress) = self.progress.as_mut() {
                                 progress.cancel_requested = false;
@@ -1731,6 +1820,15 @@ impl App {
                 if result.composed.is_some() {
                     lines.push(format!("Overlay operations: {}", result.overlay_operations));
                 }
+                let destination = request.device.as_ref().map(|device| {
+                    format!(
+                        "{} · {} · {} bytes",
+                        device.path,
+                        device.display_name(),
+                        device.capacity
+                    )
+                });
+                let safe_removal = result.flashed;
                 if result.flashed {
                     lines.push(format!(
                         "Destination: {}",
@@ -1745,8 +1843,7 @@ impl App {
                     );
                     lines.push("Remove the card safely before booting.".into());
                 }
-                self.last_result = Some(lines.join("\n"));
-                self.modal = Some(Modal::Result {
+                self.show_result(ResultState {
                     success: true,
                     title: if result.flashed {
                         "Deployment complete".into()
@@ -1754,28 +1851,70 @@ impl App {
                         "Image saved".into()
                     },
                     lines,
+                    flashed: result.flashed,
+                    safe_removal,
+                    image_name: result
+                        .image_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| result.image_path.display().to_string()),
+                    image_path: result.image_path.clone(),
+                    destination,
+                    bytes: result.image_size,
+                    sha256: result.image_sha256.clone(),
+                    elapsed_seconds,
+                    bytes_per_second,
+                    overlay_operations: result.overlay_operations,
                 });
             }
             Err(error) => {
+                let cancelled = error.contains("cancelled");
                 let lines = vec![
                     error.clone(),
                     String::new(),
-                    if request.flash {
+                    if request.flash && cancelled {
+                        "Cancelled before writing. The card was not modified.".to_owned()
+                    } else if request.flash {
                         "If a write started, treat the card as incomplete. Do not boot it."
                             .to_owned()
                     } else {
                         "No incomplete output is published as successful.".to_owned()
                     },
                 ];
-                self.last_result = Some(lines.join("\n"));
-                self.modal = Some(Modal::Result {
+                if !request.flash {
+                    self.tab = Tab::Customise;
+                    self.set_focus(ControlId::Save);
+                }
+                let destination = request.device.as_ref().map(|device| {
+                    format!(
+                        "{} · {} · {} bytes",
+                        device.path,
+                        device.display_name(),
+                        device.capacity
+                    )
+                });
+                self.show_result(ResultState {
                     success: false,
-                    title: if error.contains("cancelled") {
+                    title: if cancelled {
                         "Cancelled".into()
                     } else {
                         "Deployment failed".into()
                     },
                     lines,
+                    flashed: request.flash,
+                    safe_removal: false,
+                    image_name: request
+                        .image
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    image_path: request.image.clone(),
+                    destination,
+                    bytes: 0,
+                    sha256: String::new(),
+                    elapsed_seconds,
+                    bytes_per_second,
+                    overlay_operations: 0,
                 });
             }
         }
@@ -1784,11 +1923,89 @@ impl App {
         }
     }
 
+    fn show_result(&mut self, state: ResultState) {
+        self.last_result = Some(state.lines.join("\n"));
+        self.result_scroll = 0;
+        self.result_choice = ResultChoice::Done;
+        self.result = Some(state);
+        self.modal = None;
+        self.screen = Screen::Result;
+    }
+
     fn dismiss_result(&mut self) {
         self.modal = None;
+        self.result = None;
+        self.result_choice = ResultChoice::Done;
         self.progress = None;
         self.cancel_flag = None;
         self.screen = Screen::Main;
+    }
+
+    fn flash_another(&mut self) {
+        let Some(result) = self.result.as_ref() else {
+            return;
+        };
+        if !(result.success && result.flashed) {
+            return;
+        }
+        self.result = None;
+        self.result_choice = ResultChoice::Done;
+        self.progress = None;
+        self.cancel_flag = None;
+        self.modal = None;
+        self.selected_device = None;
+        self.tab = Tab::Flash;
+        self.set_focus(ControlId::DeviceList);
+        self.screen = Screen::Main;
+        self.notice = Some("Choose a destination card before flashing again.".into());
+    }
+
+    fn handle_result_key(&mut self, key: KeyEvent) {
+        let max_scroll = self.result.as_ref().map_or(0, |result| {
+            result
+                .lines
+                .len()
+                .saturating_add(result.sha256.len() / 32)
+                .saturating_add(4)
+        });
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.result_scroll = self.result_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.result_scroll = self.result_scroll.saturating_add(1).min(max_scroll);
+            }
+            KeyCode::PageUp => {
+                self.result_scroll = self.result_scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                self.result_scroll = self.result_scroll.saturating_add(10).min(max_scroll);
+            }
+            KeyCode::Home => self.result_scroll = 0,
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                let can_flash_another = self
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result.success && result.flashed);
+                if can_flash_another {
+                    self.result_choice = if self.result_choice == ResultChoice::Done {
+                        ResultChoice::FlashAnother
+                    } else {
+                        ResultChoice::Done
+                    };
+                }
+            }
+            KeyCode::Enter => {
+                if self.result_choice == ResultChoice::FlashAnother {
+                    self.flash_another();
+                } else {
+                    self.dismiss_result();
+                }
+            }
+            KeyCode::Esc => self.dismiss_result(),
+            KeyCode::Char('q') => self.should_quit = true,
+            _ => {}
+        }
     }
 
     /// Request cancellation before any destructive write starts.
@@ -1935,6 +2152,7 @@ impl App {
             Screen::Browser => self.handle_browser_key(key),
             Screen::Preview => self.handle_preview_key(key),
             Screen::Progress => self.handle_progress_key(key),
+            Screen::Result => self.handle_result_key(key),
         }
     }
 
@@ -1959,7 +2177,7 @@ impl App {
                     self.modal = Some(Modal::Help { scroll });
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
+                    scroll = scroll.saturating_add(1).min(48);
                     self.modal = Some(Modal::Help { scroll });
                 }
                 KeyCode::PageUp => {
@@ -1967,7 +2185,7 @@ impl App {
                     self.modal = Some(Modal::Help { scroll });
                 }
                 KeyCode::PageDown => {
-                    scroll = scroll.saturating_add(10);
+                    scroll = scroll.saturating_add(10).min(48);
                     self.modal = Some(Modal::Help { scroll });
                 }
                 _ => self.modal = Some(Modal::Help { scroll }),
@@ -1979,7 +2197,8 @@ impl App {
                     self.modal = Some(Modal::Diagnostics { scroll });
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
+                    let max = self.diagnostics_lines().len().saturating_sub(1);
+                    scroll = scroll.saturating_add(1).min(max);
                     self.modal = Some(Modal::Diagnostics { scroll });
                 }
                 KeyCode::PageUp => {
@@ -1987,7 +2206,8 @@ impl App {
                     self.modal = Some(Modal::Diagnostics { scroll });
                 }
                 KeyCode::PageDown => {
-                    scroll = scroll.saturating_add(10);
+                    let max = self.diagnostics_lines().len().saturating_sub(1);
+                    scroll = scroll.saturating_add(10).min(max);
                     self.modal = Some(Modal::Diagnostics { scroll });
                 }
                 _ => self.modal = Some(Modal::Diagnostics { scroll }),
@@ -1999,7 +2219,8 @@ impl App {
                     self.modal = Some(Modal::ImageInfo { scroll });
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
+                    let max = self.image_details_lines().len().saturating_sub(1);
+                    scroll = scroll.saturating_add(1).min(max);
                     self.modal = Some(Modal::ImageInfo { scroll });
                 }
                 KeyCode::PageUp => {
@@ -2007,7 +2228,8 @@ impl App {
                     self.modal = Some(Modal::ImageInfo { scroll });
                 }
                 KeyCode::PageDown => {
-                    scroll = scroll.saturating_add(10);
+                    let max = self.image_details_lines().len().saturating_sub(1);
+                    scroll = scroll.saturating_add(10).min(max);
                     self.modal = Some(Modal::ImageInfo { scroll });
                 }
                 _ => self.modal = Some(Modal::ImageInfo { scroll }),

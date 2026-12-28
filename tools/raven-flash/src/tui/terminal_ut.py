@@ -50,7 +50,7 @@ def exercise(dismiss):
             os.write(master, b"\x1b")
         else:
             os.write(master, b"/dev/testcard\r")
-            wait_for(b"Deployment complete")
+            wait_for(b"Image successfully written and verified")
             assert transcript.count(b"Type the exact device path") == 1
             assert not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)
             os.write(master, dismiss)
