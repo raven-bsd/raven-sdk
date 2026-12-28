@@ -28,7 +28,7 @@ use raven_flash_core::{
     run_deploy_with,
 };
 use raven_image::{OpenedImage, open_image};
-use raven_overlay::{Plan, plan_image};
+use raven_overlay::{Plan, plan_image_with_deletions};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::collections::BTreeMap;
 use std::io;
@@ -102,7 +102,8 @@ fn spawn_plan_worker(request: PlanRequest) -> PlanWorker {
     let (sender, receiver) = channel();
     let handle = thread::spawn(move || {
         let result =
-            plan_image(&request.base, &request.overlays).map_err(|error| error.to_string());
+            plan_image_with_deletions(&request.base, &request.overlays, &request.deletions)
+                .map_err(|error| error.to_string());
         let _ = sender.send((request, result));
     });
     PlanWorker {

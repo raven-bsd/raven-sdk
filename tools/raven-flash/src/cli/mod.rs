@@ -5,9 +5,10 @@
 
 use raven_flash_core::human_bytes;
 use raven_image::{
-    ComposedImage, ImageInfo, OpenedImage, SidecarState, compose_image, open_image, verify_image,
+    ComposeChangeRecord, ComposeCounts, ComposeProvenance, ComposedImage, ImageInfo, OpenedImage,
+    SidecarState, compose_image_with_provenance, open_image, verify_image,
 };
-use raven_overlay::{ChangeKind, EntryKind, Plan, plan_image};
+use raven_overlay::{ChangeKind, EntryKind, Plan, plan_image_with_deletions};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -40,12 +41,14 @@ pub enum Command {
     Preview {
         image: PathBuf,
         overlays: Vec<PathBuf>,
+        deletions: Vec<String>,
         verbose: bool,
     },
     /// Compose a customised image without flashing.
     Compose {
         image: PathBuf,
         overlays: Vec<PathBuf>,
+        deletions: Vec<String>,
         output: PathBuf,
         verbose: bool,
     },
@@ -80,8 +83,8 @@ usage:
   raven-flash list [--verbose]             list eligible deployment devices
   raven-flash verify IMAGE [--verbose]     verify an image
   raven-flash inspect IMAGE [--verbose]    display image information
-  raven-flash preview IMAGE --overlay DIR [--overlay DIR ...]
-  raven-flash compose IMAGE --overlay DIR [--overlay DIR ...] --output OUTPUT
+  raven-flash preview IMAGE [--overlay DIR ...] [--delete GUEST_PATH ...]
+  raven-flash compose IMAGE [--overlay DIR ...] [--delete GUEST_PATH ...] --output OUTPUT
 
 Inspection, preview and composition are non-interactive. Physical flashing is available only through the interactive TUI and always requires typing the exact device path after selecting an eligible card.
 ";
@@ -95,6 +98,25 @@ fn take_overlay_value(
         .get(*index + 1)
         .ok_or_else(|| CliError::new(EXIT_USAGE, "--overlay requires a directory"))?;
     overlays.push(PathBuf::from(value));
+    *index += 2;
+    Ok(())
+}
+
+fn take_delete_value(
+    args: &[String],
+    index: &mut usize,
+    deletions: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| CliError::new(EXIT_USAGE, "--delete requires a guest path"))?;
+    if !value.starts_with('/') {
+        return Err(CliError::new(
+            EXIT_USAGE,
+            "--delete requires an absolute guest path",
+        ));
+    }
+    deletions.push(value.clone());
     *index += 2;
     Ok(())
 }
@@ -166,6 +188,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
             }
             let image = PathBuf::from(&filtered[1]);
             let mut overlays = Vec::new();
+            let mut deletions = Vec::new();
             let mut index = 2;
             while index < filtered.len() {
                 match filtered[index].as_str() {
@@ -176,6 +199,18 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
                         overlays.push(PathBuf::from(&other["--overlay=".len()..]));
                         index += 1;
                     }
+                    "--delete" => take_delete_value(&filtered, &mut index, &mut deletions)?,
+                    other if other.starts_with("--delete=") => {
+                        let value = &other["--delete=".len()..];
+                        if !value.starts_with('/') {
+                            return Err(CliError::new(
+                                EXIT_USAGE,
+                                "--delete requires an absolute guest path",
+                            ));
+                        }
+                        deletions.push(value.to_owned());
+                        index += 1;
+                    }
                     other => {
                         return Err(CliError::new(
                             EXIT_USAGE,
@@ -184,15 +219,16 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
                     }
                 }
             }
-            if overlays.is_empty() {
+            if overlays.is_empty() && deletions.is_empty() {
                 return Err(CliError::new(
                     EXIT_USAGE,
-                    "preview requires at least one --overlay DIRECTORY",
+                    "preview requires at least one --overlay DIRECTORY or --delete PATH",
                 ));
             }
             Ok(Command::Preview {
                 image,
                 overlays,
+                deletions,
                 verbose,
             })
         }
@@ -205,6 +241,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
             }
             let image = PathBuf::from(&filtered[1]);
             let mut overlays = Vec::new();
+            let mut deletions = Vec::new();
             let mut output = None;
             let mut index = 2;
             while index < filtered.len() {
@@ -214,6 +251,18 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
                     }
                     other if other.starts_with("--overlay=") => {
                         overlays.push(PathBuf::from(&other["--overlay=".len()..]));
+                        index += 1;
+                    }
+                    "--delete" => take_delete_value(&filtered, &mut index, &mut deletions)?,
+                    other if other.starts_with("--delete=") => {
+                        let value = &other["--delete=".len()..];
+                        if !value.starts_with('/') {
+                            return Err(CliError::new(
+                                EXIT_USAGE,
+                                "--delete requires an absolute guest path",
+                            ));
+                        }
+                        deletions.push(value.to_owned());
                         index += 1;
                     }
                     "--output" => {
@@ -242,10 +291,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
                     }
                 }
             }
-            if overlays.is_empty() {
+            if overlays.is_empty() && deletions.is_empty() {
                 return Err(CliError::new(
                     EXIT_USAGE,
-                    "compose requires at least one --overlay DIRECTORY",
+                    "compose requires at least one --overlay DIRECTORY or --delete PATH",
                 ));
             }
             let output = output
@@ -253,6 +302,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
             Ok(Command::Compose {
                 image,
                 overlays,
+                deletions,
                 output,
                 verbose,
             })
@@ -485,9 +535,10 @@ pub fn preview_lines(plan: &Plan, verbose: bool) -> Vec<String> {
     }
     lines.push(String::new());
     lines.push(format!(
-        "Totals: {} added, {} replaced, {} unchanged, {} conflicting, {} invalid",
+        "Totals: {} added, {} replaced, {} deleted, {} unchanged, {} conflicting, {} invalid",
         plan.count(ChangeKind::Added),
         plan.count(ChangeKind::Replaced),
+        plan.count(ChangeKind::Deleted),
         plan.count(ChangeKind::Unchanged),
         plan.count(ChangeKind::Conflicting),
         plan.count(ChangeKind::Invalid)
@@ -609,14 +660,50 @@ fn command_verify(image: &Path, verbose: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-fn command_preview(image: &Path, overlays: &[PathBuf], verbose: bool) -> Result<(), CliError> {
+fn cli_provenance(plan: &Plan, source_sha256: &str) -> ComposeProvenance {
+    let totals = plan.totals();
+    ComposeProvenance {
+        source_sha256: source_sha256.to_owned(),
+        counts: ComposeCounts {
+            added: totals.added,
+            replaced: totals.replaced,
+            deleted: totals.deleted,
+            unchanged: totals.unchanged,
+            conflicting: totals.conflicting,
+            invalid: totals.invalid,
+        },
+        changes: plan
+            .changes
+            .iter()
+            .map(|change| ComposeChangeRecord {
+                action: change.kind.label().to_lowercase(),
+                path: change.path.clone(),
+                origin: change
+                    .overlay_root
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .or_else(|| {
+                        (change.kind == ChangeKind::Deleted).then(|| "interactive deletion".into())
+                    }),
+                reason: change.reason.clone().or_else(|| change.note.clone()),
+            })
+            .collect(),
+    }
+}
+
+fn command_preview(
+    image: &Path,
+    overlays: &[PathBuf],
+    deletions: &[String],
+    verbose: bool,
+) -> Result<(), CliError> {
     let opened = open_image(image).map_err(|error| {
         CliError::new(
             EXIT_VERIFY,
             format!("cannot validate {}: {error}", image.display()),
         )
     })?;
-    let plan = plan_image(&opened, overlays)
+    let plan = plan_image_with_deletions(&opened, overlays, deletions)
         .map_err(|error| CliError::new(EXIT_OVERLAY, format!("overlay error: {error}")))?;
     for line in preview_lines(&plan, verbose) {
         println!("{line}");
@@ -638,6 +725,7 @@ fn percent_of(done: u64, total: u64) -> Option<u64> {
 fn command_compose(
     image: &Path,
     overlays: &[PathBuf],
+    deletions: &[String],
     output: &Path,
     verbose: bool,
 ) -> Result<(), CliError> {
@@ -647,7 +735,7 @@ fn command_compose(
             format!("cannot validate {}: {error}", image.display()),
         )
     })?;
-    let plan = plan_image(&opened, overlays)
+    let plan = plan_image_with_deletions(&opened, overlays, deletions)
         .map_err(|error| CliError::new(EXIT_OVERLAY, format!("overlay error: {error}")))?;
     if !plan.space.sufficient {
         return Err(CliError::new(EXIT_SPACE, space_message(&plan)));
@@ -663,9 +751,11 @@ fn command_compose(
     }
     let mut last = Instant::now();
     let mut last_stage = "";
-    let result = compose_image(
+    let provenance = cli_provenance(&plan, &opened.info.sha256);
+    let result = compose_image_with_provenance(
         &opened,
         &plan.mutations,
+        Some(&provenance),
         output,
         &mut |sample| {
             if verbose
@@ -736,14 +826,16 @@ pub fn execute(command: Command) -> Result<(), CliError> {
         Command::Preview {
             image,
             overlays,
+            deletions,
             verbose,
-        } => command_preview(&image, &overlays, verbose),
+        } => command_preview(&image, &overlays, &deletions, verbose),
         Command::Compose {
             image,
             overlays,
+            deletions,
             output,
             verbose,
-        } => command_compose(&image, &overlays, &output, verbose),
+        } => command_compose(&image, &overlays, &deletions, &output, verbose),
         Command::Tui {
             image,
             overlays,

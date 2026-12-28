@@ -38,8 +38,12 @@ fn complete_plan_request(app: &mut App) {
     let Some(request) = app.take_plan_request() else {
         return;
     };
-    let result = raven_overlay::plan_image(&request.base, &request.overlays)
-        .map_err(|error| error.to_string());
+    let result = raven_overlay::plan_image_with_deletions(
+        &request.base,
+        &request.overlays,
+        &request.deletions,
+    )
+    .map_err(|error| error.to_string());
     app.apply_plan_result(request, result);
 }
 
@@ -342,6 +346,7 @@ fn progress_app(total: u64, done: u64, stage: Stage) -> App {
         request: DeployRequest {
             image: PathBuf::from("ravenbsd-rpi4-0.1-release-custom.img"),
             overlays: Vec::new(),
+            deletions: Vec::new(),
             output: None,
             flash: true,
             device: Some(Device::synthetic(

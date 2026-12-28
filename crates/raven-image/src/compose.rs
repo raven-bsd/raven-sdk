@@ -106,6 +106,47 @@ pub enum Mutation {
     },
 }
 
+/// Versioned change counts recorded in a developer manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposeCounts {
+    /// New entries.
+    pub added: usize,
+    /// Replaced entries.
+    pub replaced: usize,
+    /// Deleted entries.
+    pub deleted: usize,
+    /// Unchanged entries.
+    pub unchanged: usize,
+    /// Conflicting entries.
+    pub conflicting: usize,
+    /// Invalid entries.
+    pub invalid: usize,
+}
+
+/// One planned change recorded in manifest provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeChangeRecord {
+    /// Change action label.
+    pub action: String,
+    /// Absolute guest path.
+    pub path: String,
+    /// Originating overlay or interactive deletion.
+    pub origin: Option<String>,
+    /// Reason or note, when present.
+    pub reason: Option<String>,
+}
+
+/// Composition provenance attached to a new developer manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposeProvenance {
+    /// SHA-256 of the source image bytes.
+    pub source_sha256: String,
+    /// Versioned change counts.
+    pub counts: ComposeCounts,
+    /// Per-path change provenance.
+    pub changes: Vec<ComposeChangeRecord>,
+}
+
 /// Successful composition result.
 #[derive(Clone, Debug)]
 pub struct ComposedImage {
@@ -121,6 +162,8 @@ pub struct ComposedImage {
     pub checksum_path: PathBuf,
     /// Manifest sidecar path.
     pub manifest_path: PathBuf,
+    /// Versioned change counts recorded for this composition.
+    pub counts: ComposeCounts,
 }
 
 fn host_available_bytes(directory: &Path) -> Result<u64> {
@@ -832,6 +875,7 @@ fn manifest_json(
     size: u64,
     mutations: &[Mutation],
     partitions: &[raven_proto_block::gpt::Partition],
+    provenance: Option<&ComposeProvenance>,
 ) -> serde_json::Value {
     let layout: Vec<serde_json::Value> = partitions
         .iter()
@@ -844,6 +888,26 @@ fn manifest_json(
             })
         })
         .collect();
+    let counts = provenance
+        .map(|value| &value.counts)
+        .cloned()
+        .unwrap_or_default();
+    let changes: Vec<serde_json::Value> = provenance
+        .map(|value| {
+            value
+                .changes
+                .iter()
+                .map(|change| {
+                    serde_json::json!({
+                        "action": change.action,
+                        "path": change.path,
+                        "origin": change.origin,
+                        "reason": change.reason,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     serde_json::json!({
         "kind": "raven-sdk-composed-image",
         "developer_modified": true,
@@ -860,6 +924,22 @@ fn manifest_json(
         "revision": base.info.revision,
         "image_name": output_name,
         "overlay_operations": mutations.len(),
+        "composition": {
+            "schema": 1,
+            "source_sha256": provenance
+                .map(|value| value.source_sha256.clone())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| base.info.sha256.clone()),
+            "counts": {
+                "added": counts.added,
+                "replaced": counts.replaced,
+                "deleted": counts.deleted,
+                "unchanged": counts.unchanged,
+                "conflicting": counts.conflicting,
+                "invalid": counts.invalid,
+            },
+            "changes": changes,
+        },
         "partitions": layout,
     })
 }
@@ -868,6 +948,18 @@ fn manifest_json(
 pub fn compose_image(
     base: &OpenedImage,
     mutations: &[Mutation],
+    output: &Path,
+    progress: &mut dyn FnMut(ComposeProgress),
+    cancel: Option<&AtomicBool>,
+) -> Result<ComposedImage> {
+    compose_image_with_provenance(base, mutations, None, output, progress, cancel)
+}
+
+/// Compose overlays and deletions and record versioned provenance in the manifest.
+pub fn compose_image_with_provenance(
+    base: &OpenedImage,
+    mutations: &[Mutation],
+    provenance: Option<&ComposeProvenance>,
     output: &Path,
     progress: &mut dyn FnMut(ComposeProgress),
     cancel: Option<&AtomicBool>,
@@ -961,7 +1053,15 @@ pub fn compose_image(
         .context("set output permissions")?;
     temp.as_file().sync_all().context("sync output image")?;
     check_cancel(cancel)?;
-    let manifest = manifest_json(base, output_name, &sha256, size, mutations, &partitions);
+    let manifest = manifest_json(
+        base,
+        output_name,
+        &sha256,
+        size,
+        mutations,
+        &partitions,
+        provenance,
+    );
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let checksum_bytes = format!("{sha256}  {output_name}\n");
     let checksum_temp = write_sidecar_temp(parent, checksum_bytes.as_bytes())?;
@@ -999,5 +1099,8 @@ pub fn compose_image(
         mutations: mutations.len(),
         checksum_path: sidecars.checksum,
         manifest_path: sidecars.manifest,
+        counts: provenance
+            .map(|value| value.counts.clone())
+            .unwrap_or_default(),
     })
 }

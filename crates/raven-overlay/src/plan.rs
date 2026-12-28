@@ -16,6 +16,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::effective::{
+    EffectiveEntry, EffectiveNode, EffectiveTree, EntryMetadata, EntryOrigin, GuestSource,
+    PendingState, RemovalKind, SourceEntry, TreeError,
+};
 use crate::elf::{ElfAnalysis, ElfArch, analyze_elf, is_elf, parse_arch};
 use crate::manifest::{OVERLAY_MANIFEST_FILENAME, OverlayManifest, load_overlay_manifest};
 
@@ -31,6 +35,8 @@ pub enum ChangeKind {
     Added,
     /// Existing entry replaced or its metadata changed.
     Replaced,
+    /// Existing entry removed from the effective guest filesystem.
+    Deleted,
     /// Entry already matches the overlay.
     Unchanged,
     /// Unresolvable type or parent conflict.
@@ -45,6 +51,7 @@ impl ChangeKind {
         match self {
             Self::Added => '+',
             Self::Replaced => '~',
+            Self::Deleted => '-',
             Self::Unchanged => '=',
             Self::Conflicting => '!',
             Self::Invalid => 'x',
@@ -56,6 +63,7 @@ impl ChangeKind {
         match self {
             Self::Added => "Added",
             Self::Replaced => "Replaced",
+            Self::Deleted => "Deleted",
             Self::Unchanged => "Unchanged",
             Self::Conflicting => "Conflicting",
             Self::Invalid => "Invalid",
@@ -93,6 +101,36 @@ impl EntryKind {
     }
 }
 
+/// Attributes of a guest filesystem entry before a planned change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryAttributes {
+    /// Object kind.
+    pub kind: EntryKind,
+    /// Permission and set-id bits.
+    pub mode: u16,
+    /// Owner user id.
+    pub uid: u32,
+    /// Owner group id.
+    pub gid: u32,
+    /// Content size in bytes.
+    pub size: u64,
+    /// Modification time.
+    pub mtime: Timespec,
+}
+
+impl EntryAttributes {
+    fn from_metadata(kind: EntryKind, metadata: &EntryMetadata) -> Self {
+        Self {
+            kind,
+            mode: metadata.mode,
+            uid: metadata.uid,
+            gid: metadata.gid,
+            size: metadata.size,
+            mtime: metadata.mtime,
+        }
+    }
+}
+
 /// One preview change with provenance and reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -112,6 +150,8 @@ pub struct Change {
     pub reason: Option<String>,
     /// Non-blocking note (for example an ordered override).
     pub note: Option<String>,
+    /// Attributes of the base entry before this change, when one existed.
+    pub before: Option<EntryAttributes>,
 }
 
 /// UFS capacity accounting for the planned overlay.
@@ -141,6 +181,62 @@ impl SpaceEstimate {
     pub fn shortage_inodes(&self) -> u64 {
         self.required_inodes.saturating_sub(self.free_inodes)
     }
+
+    /// Explain any byte or inode shortage, or return `None` when sufficient.
+    pub fn shortage_summary(&self) -> Option<String> {
+        if self.sufficient {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.required_bytes > self.available_bytes {
+            parts.push(format!(
+                "{} bytes required, {} bytes available ({} byte shortage)",
+                self.required_bytes,
+                self.available_bytes,
+                self.shortage_bytes()
+            ));
+        }
+        if self.required_inodes > self.free_inodes {
+            parts.push(format!(
+                "{} inodes required, {} free ({} inode shortage)",
+                self.required_inodes,
+                self.free_inodes,
+                self.shortage_inodes()
+            ));
+        }
+        if parts.is_empty() {
+            parts.push("planner marked the capacity estimate insufficient".into());
+        }
+        Some(parts.join("; "))
+    }
+
+    /// Human-readable capacity explanation including shortages.
+    pub fn explanation(&self) -> String {
+        match self.shortage_summary() {
+            Some(shortage) => format!("insufficient UFS space: {shortage}"),
+            None => format!(
+                "peak additional {} bytes and {} inodes fit within {} available bytes and {} free inodes",
+                self.required_bytes, self.required_inodes, self.available_bytes, self.free_inodes
+            ),
+        }
+    }
+}
+
+/// Counts of plan change classifications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeTotals {
+    /// New entries.
+    pub added: usize,
+    /// Replaced entries.
+    pub replaced: usize,
+    /// Removed entries.
+    pub deleted: usize,
+    /// Unchanged entries and visible no-ops.
+    pub unchanged: usize,
+    /// Conflicting entries.
+    pub conflicting: usize,
+    /// Invalid entries.
+    pub invalid: usize,
 }
 
 /// Final overlay composition plan.
@@ -180,6 +276,48 @@ impl Plan {
             .count()
     }
 
+    /// Consistent totals for every change classification.
+    pub fn totals(&self) -> ChangeTotals {
+        ChangeTotals {
+            added: self.count(ChangeKind::Added),
+            replaced: self.count(ChangeKind::Replaced),
+            deleted: self.count(ChangeKind::Deleted),
+            unchanged: self.count(ChangeKind::Unchanged),
+            conflicting: self.count(ChangeKind::Conflicting),
+            invalid: self.count(ChangeKind::Invalid),
+        }
+    }
+
+    /// Number of added changes.
+    pub fn added_count(&self) -> usize {
+        self.count(ChangeKind::Added)
+    }
+
+    /// Number of replaced changes.
+    pub fn replaced_count(&self) -> usize {
+        self.count(ChangeKind::Replaced)
+    }
+
+    /// Number of deleted changes.
+    pub fn deleted_count(&self) -> usize {
+        self.count(ChangeKind::Deleted)
+    }
+
+    /// Number of unchanged entries and visible no-ops.
+    pub fn unchanged_count(&self) -> usize {
+        self.count(ChangeKind::Unchanged)
+    }
+
+    /// Number of conflicting entries.
+    pub fn conflict_count(&self) -> usize {
+        self.count(ChangeKind::Conflicting)
+    }
+
+    /// Number of invalid entries.
+    pub fn invalid_count(&self) -> usize {
+        self.count(ChangeKind::Invalid)
+    }
+
     /// Total size of added and replaced file content.
     pub fn incoming_bytes(&self) -> u64 {
         self.changes
@@ -195,14 +333,39 @@ impl Plan {
             .sum()
     }
 
+    /// Human-readable blocking reasons including capacity and change conflicts.
+    pub fn blocking_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if let Some(shortage) = self.space.shortage_summary() {
+            reasons.push(shortage);
+        }
+        for change in &self.changes {
+            if change.kind.blocks() {
+                reasons.push(format!(
+                    "{} ({}): {}",
+                    change.path,
+                    change.kind.label(),
+                    change.reason.as_deref().unwrap_or("blocked")
+                ));
+            }
+        }
+        reasons
+    }
+
     /// Concise human-readable space line.
     pub fn space_summary(&self) -> String {
-        format!(
-            "estimated additional {} of {} available (capacity {})",
+        let base = format!(
+            "peak additional {} of {} available (capacity {}, {} of {} free inodes)",
             human_bytes(self.space.required_bytes),
             human_bytes(self.space.available_bytes),
-            human_bytes(self.space.capacity_bytes)
-        )
+            human_bytes(self.space.capacity_bytes),
+            self.space.required_inodes,
+            self.space.free_inodes
+        );
+        match self.space.shortage_summary() {
+            Some(shortage) => format!("{base}; {shortage}"),
+            None => base,
+        }
     }
 }
 
@@ -214,6 +377,7 @@ enum HostKind {
     Special,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct Scanned {
     path: String,
@@ -565,54 +729,6 @@ fn scan_overlay(root: &Path, origin: usize) -> Result<Vec<Scanned>> {
     Ok(scan_overlay_with_manifest(root, origin)?.0)
 }
 
-type MergedOverlays = (Vec<Scanned>, Vec<String>, Vec<(usize, OverlayManifest)>);
-
-fn merge_overlays(overlays: &[PathBuf]) -> Result<MergedOverlays> {
-    let mut merged: BTreeMap<String, Scanned> = BTreeMap::new();
-    let mut warnings = Vec::new();
-    let mut manifests = Vec::new();
-    for (index, root) in overlays.iter().enumerate() {
-        let (entries, manifest) = scan_overlay_with_manifest(root, index)?;
-        if let Some(manifest) = manifest {
-            manifests.push((index, manifest));
-        }
-        for mut entry in entries {
-            if let Some(previous) = merged.get(&entry.path) {
-                let previous_type = previous.kind;
-                let current_type = entry.kind;
-                let type_conflict = previous_type != current_type
-                    && !(matches!(previous_type, HostKind::File | HostKind::Symlink)
-                        && matches!(current_type, HostKind::File | HostKind::Symlink));
-                if type_conflict {
-                    entry.conflict = Some(format!(
-                        "conflicting entry types between overlay #{} and overlay #{}",
-                        previous.origin + 1,
-                        entry.origin + 1
-                    ));
-                    entry.invalid = None;
-                } else if entry.invalid.is_none() {
-                    entry.override_note = Some(format!(
-                        "ordered override of overlay #{}",
-                        previous.origin + 1
-                    ));
-                }
-                if entry.override_note.is_some()
-                    && previous.kind == HostKind::File
-                    && entry.kind == HostKind::File
-                {
-                    warnings.push(format!(
-                        "{}: overridden by later overlay #{}",
-                        entry.path,
-                        entry.origin + 1
-                    ));
-                }
-            }
-            merged.insert(entry.path.clone(), entry);
-        }
-    }
-    Ok((merged.into_values().collect(), warnings, manifests))
-}
-
 /// Derive the target ELF architecture from regular ELF files in the image.
 pub fn detect_image_arch(base: &OpenedImage) -> Result<(Option<ElfArch>, Option<String>), String> {
     let mut fs = base.base_fs()?;
@@ -666,10 +782,6 @@ fn round_up(value: u64, align: u64) -> u64 {
     }
 }
 
-fn depth_of(path: &str) -> usize {
-    path.matches('/').count()
-}
-
 fn target_of_mutation(mutation: &Mutation) -> &str {
     match mutation {
         Mutation::Mkdir { target, .. }
@@ -678,13 +790,6 @@ fn target_of_mutation(mutation: &Mutation) -> &str {
         | Mutation::Unlink { target, .. }
         | Mutation::Rmdir { target, .. } => target,
     }
-}
-
-fn mutation_paths(mutations: &[Mutation]) -> BTreeSet<String> {
-    mutations
-        .iter()
-        .map(|mutation| target_of_mutation(mutation).to_owned())
-        .collect()
 }
 
 fn parent_candidates(path: &str) -> Vec<String> {
@@ -700,30 +805,1476 @@ fn parent_candidates(path: &str) -> Vec<String> {
     result
 }
 
-fn dependency_exists(fs: &mut BaseFs, planned_paths: &BTreeSet<String>, path: &str) -> bool {
-    if planned_paths.contains(path) {
-        return true;
-    }
-    matches!(fs.lstat(path), Ok(BaseEntry::Present(_)))
+fn path_is_descendant(ancestor: &str, path: &str) -> bool {
+    path != ancestor
+        && (ancestor == "/"
+            || path
+                .strip_prefix(ancestor)
+                .is_some_and(|rest| rest.starts_with('/')))
 }
 
-/// Build a deterministic composition plan for one or more overlay directories.
-pub fn plan_image(base: &OpenedImage, overlays: &[PathBuf]) -> Result<Plan> {
-    if overlays.is_empty() {
-        bail!("at least one overlay directory is required");
+fn entry_kind_of(host: HostKind) -> EntryKind {
+    match host {
+        HostKind::File => EntryKind::File,
+        HostKind::Directory => EntryKind::Directory,
+        HostKind::Symlink => EntryKind::Symlink,
+        HostKind::Special => EntryKind::Special,
     }
-    let (scanned, mut warnings, manifests) = merge_overlays(overlays)?;
-    for (index, manifest) in manifests {
-        if !manifest.remove.is_empty() {
-            bail!(
-                "overlay #{} declares {} unsupported removal declaration(s) in {}; removal planning is not implemented yet",
-                index + 1,
-                manifest.remove.len(),
-                OVERLAY_MANIFEST_FILENAME
-            );
+}
+
+fn split_parent(target: &str) -> Result<(String, String), String> {
+    if !target.starts_with('/') || target == "/" {
+        return Err(format!("invalid target path: {target}"));
+    }
+    let Some(index) = target.rfind('/') else {
+        return Err(format!("invalid target path: {target}"));
+    };
+    let parent = if index == 0 {
+        "/".to_owned()
+    } else {
+        target[..index].to_owned()
+    };
+    let name = target[index + 1..].to_owned();
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("invalid target path: {target}"));
+    }
+    Ok((parent, name))
+}
+
+fn dirent_size(name_len: usize) -> u64 {
+    8 + ((name_len + 1 + 3) & !3) as u64
+}
+
+struct OverlayLayer {
+    index: usize,
+    root: PathBuf,
+    entries: Vec<Scanned>,
+    manifest: OverlayManifest,
+}
+
+#[derive(Clone)]
+struct BlockedRecord {
+    kind: ChangeKind,
+    entry: EntryKind,
+    size: u64,
+    overlay_index: Option<usize>,
+    overlay_root: Option<PathBuf>,
+    reason: Option<String>,
+    note: Option<String>,
+}
+
+struct NoopRecord {
+    entry: EntryKind,
+    overlay_index: Option<usize>,
+    overlay_root: Option<PathBuf>,
+    reason: String,
+}
+
+fn scan_layers(overlays: &[PathBuf]) -> Result<Vec<OverlayLayer>> {
+    let mut layers = Vec::with_capacity(overlays.len());
+    for (index, root) in overlays.iter().enumerate() {
+        let (mut entries, manifest) = scan_overlay_with_manifest(root, index)?;
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        layers.push(OverlayLayer {
+            index: index + 1,
+            root: root.clone(),
+            entries,
+            manifest: manifest.unwrap_or_default(),
+        });
+    }
+    Ok(layers)
+}
+
+fn collapse_removal_declarations(layer: &OverlayLayer) -> Vec<(String, RemovalKind, EntryKind)> {
+    let mut directories: Vec<String> = layer.manifest.remove.directories.clone();
+    directories.sort();
+    let mut kept_directories: Vec<String> = Vec::new();
+    for directory in directories {
+        if kept_directories
+            .iter()
+            .any(|kept| path_is_descendant(kept, &directory))
+        {
+            continue;
+        }
+        kept_directories.push(directory);
+    }
+    let mut declarations: Vec<(String, RemovalKind, EntryKind)> = Vec::new();
+    for directory in &kept_directories {
+        declarations.push((
+            directory.clone(),
+            RemovalKind::Directory,
+            EntryKind::Directory,
+        ));
+    }
+    for file in &layer.manifest.remove.files {
+        if kept_directories
+            .iter()
+            .any(|directory| path_is_descendant(directory, file))
+        {
+            continue;
+        }
+        declarations.push((file.clone(), RemovalKind::File, EntryKind::File));
+    }
+    declarations.sort_by(|left, right| left.0.cmp(&right.0));
+    declarations
+}
+
+fn metadata_for_scanned(entry: &Scanned, kind: EntryKind, fragment: u64) -> EntryMetadata {
+    let (size, blocks) = match kind {
+        EntryKind::File => (entry.size, round_up(entry.size, fragment) / 512),
+        EntryKind::Symlink => {
+            let link_len = entry
+                .link
+                .as_ref()
+                .map_or(entry.size, |link| link.len() as u64);
+            let bytes = if link_len > 120 {
+                round_up(link_len, fragment)
+            } else {
+                0
+            };
+            (link_len, bytes / 512)
+        }
+        EntryKind::Directory => (512, round_up(512, fragment) / 512),
+        EntryKind::Special => (0, 0),
+    };
+    EntryMetadata {
+        mode: entry.mode,
+        uid: ROOT_UID,
+        gid: ROOT_GID,
+        mtime: entry.mtime,
+        size,
+        ino: None,
+        nlink: 1,
+        blocks,
+    }
+}
+
+struct Planner<'a, 'b> {
+    tree: EffectiveTree<&'a mut BaseFs>,
+    fragment: u64,
+    target_arch: Option<ElfArch>,
+    warnings: Vec<String>,
+    mutations: Vec<Mutation>,
+    affected: BTreeSet<String>,
+    blocked: BTreeMap<String, BlockedRecord>,
+    noops: BTreeMap<String, NoopRecord>,
+    notes: BTreeMap<String, String>,
+    _marker: std::marker::PhantomData<&'b OpenedImage>,
+}
+
+impl<'a, 'b> Planner<'a, 'b> {
+    fn new(fs: &'a mut BaseFs, root_fs: &RootFsInfo, target_arch: Option<ElfArch>) -> Self {
+        Self {
+            tree: EffectiveTree::new(fs),
+            fragment: u64::from(root_fs.fragment_size.max(512)),
+            target_arch,
+            warnings: Vec::new(),
+            mutations: Vec::new(),
+            affected: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            noops: BTreeMap::new(),
+            notes: BTreeMap::new(),
+            _marker: std::marker::PhantomData,
         }
     }
+
+    fn base_lookup(&mut self, path: &str) -> Result<Option<SourceEntry>, TreeError> {
+        self.tree
+            .source_mut()
+            .lstat(path)
+            .map_err(TreeError::Source)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_path(
+        &mut self,
+        path: &str,
+        kind: ChangeKind,
+        entry: EntryKind,
+        size: u64,
+        origin: Option<&EntryOrigin>,
+        reason: String,
+        note: Option<String>,
+    ) {
+        let (overlay_index, overlay_root) = match origin {
+            Some(origin) => (origin.overlay_index(), origin.overlay_root()),
+            None => (None, None),
+        };
+        self.blocked.insert(
+            path.to_owned(),
+            BlockedRecord {
+                kind,
+                entry,
+                size,
+                overlay_index,
+                overlay_root,
+                reason: Some(reason),
+                note,
+            },
+        );
+        self.affected.insert(path.to_owned());
+    }
+
+    fn cancel_additions(&mut self, path: &str) {
+        self.mutations
+            .retain(|mutation| target_of_mutation(mutation) != path);
+        self.notes.remove(path);
+    }
+
+    fn special_in_subtree(
+        &mut self,
+        path: &str,
+        kind: RemovalKind,
+    ) -> Result<Option<String>, TreeError> {
+        if kind == RemovalKind::File {
+            return Ok(None);
+        }
+        let normalized = normalize_target(path).map_err(TreeError::InvalidPath)?;
+        let node = self.tree.lookup_node(&normalized)?;
+        let is_directory = matches!(&node, Some(EffectiveNode::Present(entry)) if entry.kind == EntryKind::Directory);
+        if !is_directory {
+            return Ok(None);
+        }
+        for entry in self.tree.subtree(&normalized, None)? {
+            if entry.kind == EntryKind::Special {
+                return Ok(Some(entry.path));
+            }
+        }
+        Ok(None)
+    }
+
+    fn apply_removal(
+        &mut self,
+        path: &str,
+        kind: RemovalKind,
+        hint: EntryKind,
+        origin: EntryOrigin,
+        reason: String,
+    ) -> Result<(), TreeError> {
+        let normalized = normalize_target(path).map_err(TreeError::InvalidPath)?;
+        if let Some(child) = self.special_in_subtree(&normalized, kind)? {
+            self.block_path(
+                &normalized,
+                ChangeKind::Conflicting,
+                hint,
+                0,
+                Some(&origin),
+                format!("unsupported special file cannot be removed: {child}"),
+                None,
+            );
+            return Ok(());
+        }
+        let outcome =
+            match self
+                .tree
+                .remove_path(&normalized, kind, origin.clone(), Some(reason), None)
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.block_path(
+                        &normalized,
+                        ChangeKind::Conflicting,
+                        hint,
+                        0,
+                        Some(&origin),
+                        format!("removal target cannot be traversed safely: {error}"),
+                        None,
+                    );
+                    return Ok(());
+                }
+            };
+        if let Some(conflict) = outcome.conflict {
+            self.block_path(
+                &outcome.path,
+                ChangeKind::Conflicting,
+                hint,
+                0,
+                Some(&origin),
+                conflict,
+                None,
+            );
+            return Ok(());
+        }
+        if outcome.no_op {
+            self.noops
+                .entry(outcome.path.clone())
+                .or_insert_with(|| NoopRecord {
+                    entry: hint,
+                    overlay_index: origin.overlay_index(),
+                    overlay_root: origin.overlay_root(),
+                    reason: "removal target is already absent from the effective tree".into(),
+                });
+            self.affected.insert(outcome.path);
+            return Ok(());
+        }
+        for record in outcome.entries {
+            self.affected.insert(record.path.clone());
+            if record.cancelled_addition {
+                self.cancel_additions(&record.path);
+                continue;
+            }
+            let mutation = match record.kind {
+                EntryKind::File => Mutation::Unlink {
+                    target: record.path,
+                    expected: ufs_core::FileType::Regular,
+                },
+                EntryKind::Symlink => Mutation::Unlink {
+                    target: record.path,
+                    expected: ufs_core::FileType::Symlink,
+                },
+                EntryKind::Directory => Mutation::Rmdir {
+                    target: record.path,
+                    expected: ufs_core::FileType::Directory,
+                },
+                EntryKind::Special => continue,
+            };
+            self.mutations.push(mutation);
+        }
+        Ok(())
+    }
+
+    fn apply_layer_removals(&mut self, layer: &OverlayLayer) -> Result<(), TreeError> {
+        let origin = EntryOrigin::Overlay {
+            index: layer.index,
+            root: layer.root.clone(),
+        };
+        for (path, kind, hint) in collapse_removal_declarations(layer) {
+            let reason = format!("removed by overlay #{} manifest", layer.index);
+            self.apply_removal(&path, kind, hint, origin.clone(), reason)?;
+        }
+        Ok(())
+    }
+
+    fn current_matches_scanned(&self, current: &EffectiveEntry, scanned: &Scanned) -> bool {
+        match current.kind {
+            EntryKind::Directory => scanned.kind == HostKind::Directory,
+            EntryKind::File => {
+                scanned.kind == HostKind::File
+                    && current.metadata.size == scanned.size
+                    && current.metadata.mode == scanned.mode
+                    && current.metadata.uid == ROOT_UID
+                    && current.metadata.gid == ROOT_GID
+                    && current.sha256.is_some()
+                    && current.sha256 == scanned.sha256
+            }
+            EntryKind::Symlink => {
+                scanned.kind == HostKind::Symlink
+                    && current.link == scanned.link
+                    && current.metadata.uid == ROOT_UID
+                    && current.metadata.gid == ROOT_GID
+            }
+            EntryKind::Special => false,
+        }
+    }
+
+    fn apply_layer_entries(&mut self, layer: &OverlayLayer) -> Result<(), TreeError> {
+        let origin = EntryOrigin::Overlay {
+            index: layer.index,
+            root: layer.root.clone(),
+        };
+        for scanned in &layer.entries {
+            let path = scanned.path.clone();
+            let host_kind = entry_kind_of(scanned.kind);
+            if let Some(reason) = &scanned.invalid {
+                self.block_path(
+                    &path,
+                    ChangeKind::Invalid,
+                    host_kind,
+                    scanned.size,
+                    Some(&origin),
+                    reason.clone(),
+                    scanned.override_note.clone(),
+                );
+                continue;
+            }
+            if let Some(parent) = parent_candidates(&path).into_iter().find(|parent| {
+                self.blocked
+                    .get(parent)
+                    .is_some_and(|record| record.kind.blocks())
+            }) {
+                let parent_record = self.blocked.get(&parent).cloned();
+                let (kind, reason) = parent_record
+                    .map(|record| {
+                        (
+                            record.kind,
+                            format!(
+                                "parent {parent} is already {}",
+                                record.kind.label().to_lowercase()
+                            ),
+                        )
+                    })
+                    .unwrap_or((
+                        ChangeKind::Conflicting,
+                        format!("parent {parent} is blocked"),
+                    ));
+                self.block_path(
+                    &path,
+                    kind,
+                    host_kind,
+                    scanned.size,
+                    Some(&origin),
+                    reason,
+                    scanned.override_note.clone(),
+                );
+                continue;
+            }
+            if let Some(analysis) = &scanned.elf
+                && let Some(target) = self.target_arch
+                && analysis.arch != target
+            {
+                self.block_path(
+                    &path,
+                    ChangeKind::Invalid,
+                    host_kind,
+                    scanned.size,
+                    Some(&origin),
+                    format!(
+                        "ELF architecture mismatch: binary is {}, target is {}",
+                        analysis.arch, target
+                    ),
+                    scanned.override_note.clone(),
+                );
+                continue;
+            }
+            let previous_node = match self.tree.lookup_node(&path) {
+                Ok(node) => node,
+                Err(error) => {
+                    self.block_path(
+                        &path,
+                        ChangeKind::Conflicting,
+                        host_kind,
+                        scanned.size,
+                        Some(&origin),
+                        format!("effective path cannot be traversed safely: {error}"),
+                        scanned.override_note.clone(),
+                    );
+                    continue;
+                }
+            };
+            let current = match &previous_node {
+                Some(EffectiveNode::Present(entry)) => Some(entry.clone()),
+                Some(EffectiveNode::Deleted(_)) | None => None,
+            };
+            let base = match self.base_lookup(&path) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.block_path(
+                        &path,
+                        ChangeKind::Conflicting,
+                        host_kind,
+                        scanned.size,
+                        Some(&origin),
+                        format!("base path cannot be traversed safely: {error}"),
+                        scanned.override_note.clone(),
+                    );
+                    continue;
+                }
+            };
+            if let Some(current_entry) = &current {
+                let incompatible = matches!(current_entry.kind, EntryKind::Special)
+                    || matches!(host_kind, EntryKind::Special)
+                    || (current_entry.kind == EntryKind::Directory)
+                        != (host_kind == EntryKind::Directory);
+                if incompatible {
+                    let reason = match &current_entry.origin {
+                        EntryOrigin::Overlay {
+                            index: previous_index,
+                            ..
+                        } => format!(
+                            "conflicting entry types between overlay #{previous_index} and overlay #{}",
+                            layer.index
+                        ),
+                        _ => match host_kind {
+                            EntryKind::Directory => format!(
+                                "base {} exists where overlay has a directory",
+                                current_entry.kind.label()
+                            ),
+                            EntryKind::File => format!(
+                                "base {} cannot be replaced by a regular file",
+                                current_entry.kind.label()
+                            ),
+                            EntryKind::Symlink => {
+                                if current_entry.kind == EntryKind::Directory {
+                                    "base directory cannot be replaced by a symbolic link".into()
+                                } else {
+                                    format!(
+                                        "base {} cannot be replaced by a symbolic link",
+                                        current_entry.kind.label()
+                                    )
+                                }
+                            }
+                            EntryKind::Special => "unsupported special file".into(),
+                        },
+                    };
+                    self.block_path(
+                        &path,
+                        ChangeKind::Conflicting,
+                        host_kind,
+                        scanned.size,
+                        Some(&origin),
+                        reason,
+                        None,
+                    );
+                    continue;
+                }
+            }
+            let pending = match &base {
+                None => PendingState::Added,
+                Some(source_entry) => match (source_entry.kind, host_kind) {
+                    (EntryKind::Directory, EntryKind::Directory) => PendingState::Unchanged,
+                    (EntryKind::File, EntryKind::File) => {
+                        let same_hash = match self.tree.source_mut().hash_regular(&path) {
+                            Ok(hash) => {
+                                source_entry.metadata.size == scanned.size && hash == scanned.sha256
+                            }
+                            Err(error) => {
+                                self.block_path(
+                                    &path,
+                                    ChangeKind::Conflicting,
+                                    host_kind,
+                                    scanned.size,
+                                    Some(&origin),
+                                    format!("base file cannot be read safely: {error}"),
+                                    scanned.override_note.clone(),
+                                );
+                                continue;
+                            }
+                        };
+                        let same_meta = source_entry.metadata.mode == scanned.mode
+                            && source_entry.metadata.uid == ROOT_UID
+                            && source_entry.metadata.gid == ROOT_GID;
+                        if same_hash && same_meta {
+                            PendingState::Unchanged
+                        } else {
+                            PendingState::Replaced
+                        }
+                    }
+                    (EntryKind::Symlink, EntryKind::Symlink) => {
+                        let current_link = match self.tree.source_mut().read_link(&path) {
+                            Ok(link) => link,
+                            Err(reason) => {
+                                self.block_path(
+                                    &path,
+                                    ChangeKind::Conflicting,
+                                    host_kind,
+                                    scanned.size,
+                                    Some(&origin),
+                                    format!("base symlink cannot be read safely: {reason}"),
+                                    scanned.override_note.clone(),
+                                );
+                                continue;
+                            }
+                        };
+                        if current_link == scanned.link.clone().unwrap_or_default()
+                            && source_entry.metadata.uid == ROOT_UID
+                            && source_entry.metadata.gid == ROOT_GID
+                        {
+                            PendingState::Unchanged
+                        } else {
+                            PendingState::Replaced
+                        }
+                    }
+                    _ => PendingState::Replaced,
+                },
+            };
+            let metadata = metadata_for_scanned(scanned, host_kind, self.fragment);
+            let mut entry = EffectiveEntry {
+                path: path.clone(),
+                kind: host_kind,
+                origin: origin.clone(),
+                metadata,
+                pending,
+                prior: current.as_ref().map(|entry| Box::new(entry.clone())),
+                host: scanned.host.clone(),
+                link: scanned.link.clone(),
+                sha256: scanned.sha256.clone(),
+                elf: scanned.elf.clone(),
+                reason: None,
+            };
+            let mut note = None;
+            if let Some(current_entry) = &current
+                && let EntryOrigin::Overlay {
+                    index: previous_index,
+                    ..
+                } = &current_entry.origin
+                && *previous_index != layer.index
+            {
+                note = Some(format!("ordered override of overlay #{previous_index}"));
+                if current_entry.kind == EntryKind::File && host_kind == EntryKind::File {
+                    self.warnings.push(format!(
+                        "{path}: overridden by later overlay #{}",
+                        layer.index
+                    ));
+                }
+            }
+            match host_kind {
+                EntryKind::Directory => {
+                    if let Some(current_entry) = &current {
+                        if current_entry.kind == EntryKind::Directory {
+                            entry.metadata = current_entry.metadata.clone();
+                            if current_entry.origin != EntryOrigin::Base
+                                && current_entry.pending == PendingState::Added
+                            {
+                                // An already created directory keeps its first created metadata.
+                                entry.metadata = current_entry.metadata.clone();
+                            }
+                        }
+                    } else {
+                        self.mutations.push(Mutation::Mkdir {
+                            target: path.clone(),
+                            mode: scanned.mode,
+                            uid: ROOT_UID,
+                            gid: ROOT_GID,
+                            mtime: scanned.mtime,
+                        });
+                    }
+                }
+                EntryKind::File => {
+                    let same_current = current.as_ref().is_some_and(|current_entry| {
+                        self.current_matches_scanned(current_entry, scanned)
+                    });
+                    if !same_current {
+                        self.mutations.push(Mutation::PutFile {
+                            target: path.clone(),
+                            host: scanned.host.clone().ok_or_else(|| {
+                                TreeError::Unsupported("scanned file has no host path".into())
+                            })?,
+                            mode: scanned.mode,
+                            uid: ROOT_UID,
+                            gid: ROOT_GID,
+                            mtime: scanned.mtime,
+                            expected_size: scanned.size,
+                            expected_sha256: scanned.sha256.clone().ok_or_else(|| {
+                                TreeError::Unsupported("scanned file has no hash".into())
+                            })?,
+                        });
+                    }
+                }
+                EntryKind::Symlink => {
+                    let same_current = current.as_ref().is_some_and(|current_entry| {
+                        self.current_matches_scanned(current_entry, scanned)
+                    });
+                    if !same_current {
+                        self.mutations.push(Mutation::Symlink {
+                            target: path.clone(),
+                            link: scanned.link.clone().ok_or_else(|| {
+                                TreeError::Unsupported("scanned symlink has no target".into())
+                            })?,
+                            uid: ROOT_UID,
+                            gid: ROOT_GID,
+                            mtime: scanned.mtime,
+                        });
+                    }
+                }
+                EntryKind::Special => {
+                    self.block_path(
+                        &path,
+                        ChangeKind::Invalid,
+                        EntryKind::Special,
+                        0,
+                        Some(&origin),
+                        "unsupported special file".into(),
+                        scanned.override_note.clone(),
+                    );
+                    continue;
+                }
+            }
+            entry.host = scanned.host.clone();
+            entry.link = scanned.link.clone();
+            entry.sha256 = scanned.sha256.clone();
+            entry.elf = scanned.elf.clone();
+            self.tree.put_entry(entry)?;
+            self.blocked.remove(&path);
+            self.affected.insert(path.clone());
+            match note {
+                Some(note) => {
+                    self.notes.insert(path, note);
+                }
+                None => {
+                    self.notes.remove(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_interactive_deletions(&mut self, intents: &[String]) -> Result<(), TreeError> {
+        const LEGACY_ROOTS: [&str; 5] = ["bin", "sbin", "lib", "lib64", "libexec"];
+        let mut unique = BTreeSet::new();
+        for raw in intents {
+            let normalized = match normalize_target(raw) {
+                Ok(path) => path,
+                Err(reason) => {
+                    self.block_path(
+                        raw,
+                        ChangeKind::Invalid,
+                        EntryKind::File,
+                        0,
+                        None,
+                        format!("invalid deletion target {raw:?}: {reason}"),
+                        None,
+                    );
+                    continue;
+                }
+            };
+            if normalized == "/" {
+                self.block_path(
+                    "/",
+                    ChangeKind::Invalid,
+                    EntryKind::Directory,
+                    0,
+                    None,
+                    "deletion target may not be the filesystem root".into(),
+                    None,
+                );
+                continue;
+            }
+            let first = normalized
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if LEGACY_ROOTS.contains(&first) {
+                self.block_path(
+                    &normalized,
+                    ChangeKind::Invalid,
+                    EntryKind::File,
+                    0,
+                    None,
+                    format!("deletion target attempts to modify obsolete root layout /{first}"),
+                    None,
+                );
+                continue;
+            }
+            unique.insert(normalized);
+        }
+        let mut selected_directories: Vec<String> = Vec::new();
+        for path in unique {
+            if selected_directories
+                .iter()
+                .any(|directory| path_is_descendant(directory, &path))
+            {
+                continue;
+            }
+            let node = match self.tree.lookup_node(&path) {
+                Ok(node) => node,
+                Err(error) => {
+                    self.block_path(
+                        &path,
+                        ChangeKind::Conflicting,
+                        EntryKind::File,
+                        0,
+                        None,
+                        format!("removal target cannot be traversed safely: {error}"),
+                        None,
+                    );
+                    continue;
+                }
+            };
+            let hint = match &node {
+                Some(EffectiveNode::Present(entry)) => entry.kind,
+                _ => EntryKind::File,
+            };
+            if matches!(&node, Some(EffectiveNode::Present(entry)) if entry.kind == EntryKind::Directory)
+            {
+                selected_directories.push(path.clone());
+            }
+            self.apply_removal(
+                &path,
+                RemovalKind::Any,
+                hint,
+                EntryOrigin::Interactive,
+                "deleted by interactive intent".into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn build_changes(&mut self) -> Result<Vec<Change>, TreeError> {
+        let affected: Vec<String> = self.affected.iter().cloned().collect();
+        let mut changes = Vec::new();
+        for path in affected {
+            if let Some(record) = self.blocked.get(&path).cloned() {
+                changes.push(Change {
+                    path,
+                    kind: record.kind,
+                    entry: record.entry,
+                    size: record.size,
+                    overlay_index: record.overlay_index,
+                    overlay_root: record.overlay_root,
+                    reason: record.reason,
+                    note: record.note,
+                    before: None,
+                });
+                continue;
+            }
+            let node = if let Some(tombstone) = self.tree.tombstone(&path) {
+                Some(EffectiveNode::Deleted(tombstone))
+            } else {
+                match self.tree.lookup_node(&path) {
+                    Ok(node) => node,
+                    Err(error) => {
+                        changes.push(Change {
+                            path,
+                            kind: ChangeKind::Conflicting,
+                            entry: EntryKind::File,
+                            size: 0,
+                            overlay_index: None,
+                            overlay_root: None,
+                            reason: Some(format!(
+                                "effective path cannot be traversed safely: {error}"
+                            )),
+                            note: None,
+                            before: None,
+                        });
+                        continue;
+                    }
+                }
+            };
+            match node {
+                Some(EffectiveNode::Present(entry)) => {
+                    let base = self.base_lookup(&path)?;
+                    let before = base.as_ref().map(|source| {
+                        EntryAttributes::from_metadata(source.kind, &source.metadata)
+                    });
+                    let kind = match entry.pending {
+                        PendingState::Added => ChangeKind::Added,
+                        PendingState::Replaced => ChangeKind::Replaced,
+                        PendingState::Unchanged => ChangeKind::Unchanged,
+                        PendingState::Deleted => ChangeKind::Deleted,
+                    };
+                    let size = if entry.kind == EntryKind::Directory {
+                        0
+                    } else {
+                        entry.metadata.size
+                    };
+                    changes.push(Change {
+                        path: path.clone(),
+                        kind,
+                        entry: entry.kind,
+                        size,
+                        overlay_index: entry.origin.overlay_index(),
+                        overlay_root: entry.origin.overlay_root(),
+                        reason: None,
+                        note: self.notes.get(&path).cloned(),
+                        before: if kind == ChangeKind::Added {
+                            None
+                        } else {
+                            before
+                        },
+                    });
+                }
+                Some(EffectiveNode::Deleted(tombstone)) => {
+                    if tombstone.cancelled_addition {
+                        if let Some(noop) = self.noops.get(&path) {
+                            changes.push(Change {
+                                path,
+                                kind: ChangeKind::Unchanged,
+                                entry: noop.entry,
+                                size: 0,
+                                overlay_index: noop.overlay_index,
+                                overlay_root: noop.overlay_root.clone(),
+                                reason: Some(noop.reason.clone()),
+                                note: None,
+                                before: None,
+                            });
+                        }
+                        continue;
+                    }
+                    let base = self.base_lookup(&path)?;
+                    let (entry_kind, size, before) = match base {
+                        Some(source) => {
+                            let attrs =
+                                EntryAttributes::from_metadata(source.kind, &source.metadata);
+                            let size = if source.kind == EntryKind::Directory {
+                                0
+                            } else {
+                                source.metadata.size
+                            };
+                            (source.kind, size, Some(attrs))
+                        }
+                        None => {
+                            let attrs =
+                                EntryAttributes::from_metadata(tombstone.kind, &tombstone.metadata);
+                            let size = if tombstone.kind == EntryKind::Directory {
+                                0
+                            } else {
+                                tombstone.metadata.size
+                            };
+                            (tombstone.kind, size, Some(attrs))
+                        }
+                    };
+                    let (overlay_index, overlay_root) = match &tombstone.removed_by {
+                        EntryOrigin::Overlay { index, root } => (Some(*index), Some(root.clone())),
+                        _ => (None, None),
+                    };
+                    changes.push(Change {
+                        path,
+                        kind: ChangeKind::Deleted,
+                        entry: entry_kind,
+                        size,
+                        overlay_index,
+                        overlay_root,
+                        reason: tombstone
+                            .reason
+                            .clone()
+                            .or_else(|| Some("removed from the effective guest filesystem".into())),
+                        note: None,
+                        before,
+                    });
+                }
+                None => {
+                    if let Some(noop) = self.noops.get(&path) {
+                        changes.push(Change {
+                            path,
+                            kind: ChangeKind::Unchanged,
+                            entry: noop.entry,
+                            size: 0,
+                            overlay_index: noop.overlay_index,
+                            overlay_root: noop.overlay_root.clone(),
+                            reason: Some(noop.reason.clone()),
+                            note: None,
+                            before: None,
+                        });
+                    }
+                }
+            }
+        }
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(changes)
+    }
+
+    fn final_elfs(&mut self) -> Result<Vec<(String, ElfAnalysis)>, TreeError> {
+        let affected: Vec<String> = self.affected.iter().cloned().collect();
+        let mut elfs = Vec::new();
+        for path in affected {
+            let Some(entry) = self.tree.lookup(&path)? else {
+                continue;
+            };
+            if entry.kind == EntryKind::File
+                && let Some(analysis) = entry.elf
+            {
+                if let Some(warning) = &analysis.warning {
+                    self.warnings.push(format!("{path}: {warning}"));
+                }
+                elfs.push((path, analysis));
+            }
+        }
+        Ok(elfs)
+    }
+
+    fn effective_exists(&mut self, path: &str) -> bool {
+        matches!(self.tree.lookup(path), Ok(Some(_)))
+    }
+
+    fn dependency_warnings(&mut self, elfs: &[(String, ElfAnalysis)]) -> Vec<String> {
+        let mut missing_libraries = Vec::new();
+        let search_dirs = ["/usr/lib", "/usr/local/lib"];
+        for (elf_path, analysis) in elfs {
+            for needed in &analysis.needed {
+                let found = if needed.contains('/') {
+                    let candidate = if needed.starts_with('/') {
+                        normalize_target(needed).ok()
+                    } else {
+                        let parent = elf_path
+                            .rsplit_once('/')
+                            .map(|(directory, _)| directory)
+                            .unwrap_or("");
+                        normalize_target(&format!("{parent}/{needed}")).ok()
+                    };
+                    candidate.is_some_and(|path| self.effective_exists(&path))
+                } else {
+                    search_dirs.iter().any(|directory| {
+                        let candidate = format!("{directory}/{needed}");
+                        self.effective_exists(&candidate)
+                    })
+                };
+                if !found {
+                    missing_libraries.push(format!("{elf_path}: missing dynamic library {needed}"));
+                }
+            }
+        }
+        missing_libraries
+    }
+}
+
+struct TrackedEntry {
+    kind: EntryKind,
+    ino: u64,
+    size: u64,
+}
+
+struct TrackedInode {
+    nlink: u32,
+    blocks: u64,
+    kind: EntryKind,
+}
+
+struct DirUsage {
+    size: u64,
+    used: u64,
+    allocated: u64,
+}
+
+struct SpaceTracker<'a, S: GuestSource> {
+    source: &'a mut S,
+    fragment: u64,
+    entries: BTreeMap<String, TrackedEntry>,
+    inodes: BTreeMap<u64, TrackedInode>,
+    dirs: BTreeMap<String, DirUsage>,
+    removed: BTreeSet<String>,
+    next_ino: u64,
+    delta_bytes: i64,
+    delta_inodes: i64,
+    peak_bytes: i64,
+    peak_inodes: i64,
+}
+
+impl<'a, S: GuestSource> SpaceTracker<'a, S> {
+    fn new(source: &'a mut S, fragment: u64) -> Self {
+        Self {
+            source,
+            fragment: fragment.max(512),
+            entries: BTreeMap::new(),
+            inodes: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            next_ino: 1u64 << 40,
+            delta_bytes: 0,
+            delta_inodes: 0,
+            peak_bytes: 0,
+            peak_inodes: 0,
+        }
+    }
+
+    fn alloc_ino(&mut self) -> u64 {
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.saturating_add(1);
+        ino
+    }
+
+    fn charge_alloc(&mut self, bytes: u64, inodes: u64) {
+        self.delta_bytes = self
+            .delta_bytes
+            .saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+        self.peak_bytes = self.peak_bytes.max(self.delta_bytes);
+        self.delta_inodes = self
+            .delta_inodes
+            .saturating_add(i64::try_from(inodes).unwrap_or(i64::MAX));
+        self.peak_inodes = self.peak_inodes.max(self.delta_inodes);
+    }
+
+    fn release(&mut self, bytes: u64, inodes: u64) {
+        self.delta_bytes = self
+            .delta_bytes
+            .saturating_sub(i64::try_from(bytes).unwrap_or(i64::MAX));
+        self.delta_inodes = self
+            .delta_inodes
+            .saturating_sub(i64::try_from(inodes).unwrap_or(i64::MAX));
+    }
+
+    fn ensure_entry(&mut self, path: &str) -> Result<Option<TrackedEntry>, String> {
+        if let Some(entry) = self.entries.get(path) {
+            return Ok(Some(TrackedEntry {
+                kind: entry.kind,
+                ino: entry.ino,
+                size: entry.size,
+            }));
+        }
+        if self.removed.contains(path) {
+            return Ok(None);
+        }
+        let Some(source_entry) = self.source.lstat(path)? else {
+            return Ok(None);
+        };
+        let ino = match source_entry.metadata.ino {
+            Some(ino) => ino,
+            None => self.alloc_ino(),
+        };
+        let blocks = match source_entry.kind {
+            EntryKind::Directory => {
+                let size = source_entry.metadata.size.max(512);
+                let rounded = round_up(size, self.fragment);
+                source_entry
+                    .metadata
+                    .blocks
+                    .saturating_mul(512)
+                    .max(rounded)
+            }
+            _ => source_entry.metadata.blocks.saturating_mul(512),
+        };
+        let entry = TrackedEntry {
+            kind: source_entry.kind,
+            ino,
+            size: source_entry.metadata.size,
+        };
+        self.entries.insert(path.to_owned(), entry);
+        self.inodes.entry(ino).or_insert(TrackedInode {
+            nlink: source_entry.metadata.nlink.max(1),
+            blocks,
+            kind: source_entry.kind,
+        });
+        Ok(Some(TrackedEntry {
+            kind: source_entry.kind,
+            ino,
+            size: source_entry.metadata.size,
+        }))
+    }
+
+    fn ensure_dir(&mut self, dir: &str) -> Result<(), String> {
+        if self.dirs.contains_key(dir) {
+            return Ok(());
+        }
+        let Some(entry) = self.ensure_entry(dir)? else {
+            return Err(format!("directory {dir} does not exist"));
+        };
+        if entry.kind != EntryKind::Directory {
+            return Err(format!("{dir} is not a directory"));
+        }
+        let mut size = entry.size.max(512);
+        if !size.is_multiple_of(512) {
+            size = round_up(size, 512);
+        }
+        let rounded = round_up(size, self.fragment);
+        let allocated = self
+            .inodes
+            .get(&entry.ino)
+            .map_or(rounded, |inode| inode.blocks.max(rounded));
+        let mut used = 24u64;
+        match self.source.read_dir(dir) {
+            Ok(names) => {
+                for name in names {
+                    if !name.is_empty() && name != "." && name != ".." {
+                        used = used.saturating_add(dirent_size(name.len()));
+                    }
+                }
+            }
+            Err(_) => {
+                used = size;
+            }
+        }
+        self.dirs.insert(
+            dir.to_owned(),
+            DirUsage {
+                size,
+                used,
+                allocated,
+            },
+        );
+        Ok(())
+    }
+
+    fn add_dirent(&mut self, parent: &str, name: &str) -> Result<(), String> {
+        let need = dirent_size(name.len());
+        let fragment = self.fragment;
+        let mut extra = 0u64;
+        {
+            self.ensure_dir(parent)?;
+            let dir = self
+                .dirs
+                .get_mut(parent)
+                .ok_or_else(|| format!("directory {parent} is not tracked"))?;
+            dir.used = dir.used.saturating_add(need);
+            if dir.used > dir.size {
+                dir.size = round_up(dir.used, 512);
+            }
+            let needed_alloc = round_up(dir.size, fragment);
+            if needed_alloc > dir.allocated {
+                extra = needed_alloc - dir.allocated;
+                dir.allocated = needed_alloc;
+            }
+        }
+        if extra > 0 {
+            self.charge_alloc(extra, 0);
+        }
+        Ok(())
+    }
+
+    fn remove_dirent(&mut self, parent: &str, name: &str) -> Result<(), String> {
+        let need = dirent_size(name.len());
+        self.ensure_dir(parent)?;
+        if let Some(dir) = self.dirs.get_mut(parent) {
+            dir.used = dir.used.saturating_sub(need);
+        }
+        Ok(())
+    }
+
+    fn drop_link(&mut self, ino: u64) -> bool {
+        let last = match self.inodes.get_mut(&ino) {
+            Some(inode) => {
+                if inode.kind == EntryKind::Directory {
+                    false
+                } else if inode.nlink > 1 {
+                    inode.nlink -= 1;
+                    false
+                } else {
+                    true
+                }
+            }
+            None => false,
+        };
+        if last {
+            self.inodes.remove(&ino);
+        }
+        last
+    }
+
+    fn apply(&mut self, mutation: &Mutation) -> Result<(), String> {
+        match mutation {
+            Mutation::Mkdir { target, .. } => {
+                if let Some(old) = self.ensure_entry(target)? {
+                    if old.kind == EntryKind::Directory {
+                        return Ok(());
+                    }
+                    return Err(format!("{target} exists and is not a directory"));
+                }
+                let (parent, name) = split_parent(target)?;
+                self.add_dirent(&parent, &name)?;
+                let dir_alloc = round_up(512, self.fragment);
+                let ino = self.alloc_ino();
+                self.inodes.insert(
+                    ino,
+                    TrackedInode {
+                        nlink: 2,
+                        blocks: dir_alloc,
+                        kind: EntryKind::Directory,
+                    },
+                );
+                self.entries.insert(
+                    target.clone(),
+                    TrackedEntry {
+                        kind: EntryKind::Directory,
+                        ino,
+                        size: 512,
+                    },
+                );
+                self.removed.remove(target);
+                self.dirs.insert(
+                    target.clone(),
+                    DirUsage {
+                        size: 512,
+                        used: 24,
+                        allocated: dir_alloc,
+                    },
+                );
+                self.charge_alloc(dir_alloc, 1);
+            }
+            Mutation::PutFile {
+                target,
+                expected_size,
+                ..
+            } => {
+                let size = *expected_size;
+                let new_blocks = round_up(size, self.fragment);
+                if let Some(old) = self.ensure_entry(target)? {
+                    match old.kind {
+                        EntryKind::File => {
+                            let old_blocks =
+                                self.inodes.get(&old.ino).map_or(0, |inode| inode.blocks);
+                            self.release(old_blocks, 0);
+                            self.charge_alloc(new_blocks, 0);
+                            if let Some(inode) = self.inodes.get_mut(&old.ino) {
+                                inode.blocks = new_blocks;
+                            }
+                            if let Some(entry) = self.entries.get_mut(target) {
+                                entry.size = size;
+                            }
+                        }
+                        EntryKind::Symlink | EntryKind::Special => {
+                            let old_blocks =
+                                self.inodes.get(&old.ino).map_or(0, |inode| inode.blocks);
+                            if self.drop_link(old.ino) {
+                                self.release(old_blocks, 1);
+                            }
+                            let ino = self.alloc_ino();
+                            self.inodes.insert(
+                                ino,
+                                TrackedInode {
+                                    nlink: 1,
+                                    blocks: new_blocks,
+                                    kind: EntryKind::File,
+                                },
+                            );
+                            self.entries.insert(
+                                target.clone(),
+                                TrackedEntry {
+                                    kind: EntryKind::File,
+                                    ino,
+                                    size,
+                                },
+                            );
+                            self.removed.remove(target);
+                            self.charge_alloc(new_blocks, 1);
+                        }
+                        EntryKind::Directory => {
+                            return Err(format!(
+                                "{target} is a directory and cannot be replaced by a file"
+                            ));
+                        }
+                    }
+                } else {
+                    let (parent, name) = split_parent(target)?;
+                    self.add_dirent(&parent, &name)?;
+                    let ino = self.alloc_ino();
+                    self.inodes.insert(
+                        ino,
+                        TrackedInode {
+                            nlink: 1,
+                            blocks: new_blocks,
+                            kind: EntryKind::File,
+                        },
+                    );
+                    self.entries.insert(
+                        target.clone(),
+                        TrackedEntry {
+                            kind: EntryKind::File,
+                            ino,
+                            size,
+                        },
+                    );
+                    self.removed.remove(target);
+                    self.charge_alloc(new_blocks, 1);
+                }
+            }
+            Mutation::Symlink { target, link, .. } => {
+                let link_len = link.len() as u64;
+                let blocks = if link_len > 120 {
+                    round_up(link_len, self.fragment)
+                } else {
+                    0
+                };
+                if let Some(old) = self.ensure_entry(target)? {
+                    match old.kind {
+                        EntryKind::File | EntryKind::Symlink | EntryKind::Special => {
+                            let old_blocks =
+                                self.inodes.get(&old.ino).map_or(0, |inode| inode.blocks);
+                            if self.drop_link(old.ino) {
+                                self.release(old_blocks, 1);
+                            }
+                            let ino = self.alloc_ino();
+                            self.inodes.insert(
+                                ino,
+                                TrackedInode {
+                                    nlink: 1,
+                                    blocks,
+                                    kind: EntryKind::Symlink,
+                                },
+                            );
+                            self.entries.insert(
+                                target.clone(),
+                                TrackedEntry {
+                                    kind: EntryKind::Symlink,
+                                    ino,
+                                    size: link_len,
+                                },
+                            );
+                            self.removed.remove(target);
+                            self.charge_alloc(blocks, 1);
+                        }
+                        EntryKind::Directory => {
+                            return Err(format!(
+                                "{target} is a directory and cannot be replaced by a symlink"
+                            ));
+                        }
+                    }
+                } else {
+                    let (parent, name) = split_parent(target)?;
+                    self.add_dirent(&parent, &name)?;
+                    let ino = self.alloc_ino();
+                    self.inodes.insert(
+                        ino,
+                        TrackedInode {
+                            nlink: 1,
+                            blocks,
+                            kind: EntryKind::Symlink,
+                        },
+                    );
+                    self.entries.insert(
+                        target.clone(),
+                        TrackedEntry {
+                            kind: EntryKind::Symlink,
+                            ino,
+                            size: link_len,
+                        },
+                    );
+                    self.removed.remove(target);
+                    self.charge_alloc(0, 1);
+                }
+            }
+            Mutation::Unlink { target, .. } => {
+                let Some(old) = self.ensure_entry(target)? else {
+                    return Err(format!("unlink {target}: target does not exist"));
+                };
+                if old.kind == EntryKind::Directory {
+                    return Err(format!("unlink {target}: target is a directory"));
+                }
+                let old_blocks = self.inodes.get(&old.ino).map_or(0, |inode| inode.blocks);
+                self.entries.remove(target);
+                self.removed.insert(target.clone());
+                let (parent, name) = split_parent(target)?;
+                self.remove_dirent(&parent, &name)?;
+                if self.drop_link(old.ino) {
+                    self.release(old_blocks, 1);
+                }
+            }
+            Mutation::Rmdir { target, .. } => {
+                let Some(old) = self.ensure_entry(target)? else {
+                    return Err(format!("rmdir {target}: target does not exist"));
+                };
+                if old.kind != EntryKind::Directory {
+                    return Err(format!("rmdir {target}: target is not a directory"));
+                }
+                let old_blocks = self
+                    .dirs
+                    .remove(target)
+                    .map(|dir| dir.allocated)
+                    .or_else(|| self.inodes.get(&old.ino).map(|inode| inode.blocks))
+                    .unwrap_or(0);
+                self.entries.remove(target);
+                self.removed.insert(target.clone());
+                let (parent, name) = split_parent(target)?;
+                self.remove_dirent(&parent, &name)?;
+                self.inodes.remove(&old.ino);
+                self.release(old_blocks, 1);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compute_space<S: GuestSource>(
+    source: &mut S,
+    mutations: &[Mutation],
+    root_fs: &RootFsInfo,
+) -> Result<SpaceEstimate> {
+    let fragment = u64::from(root_fs.fragment_size.max(512));
+    let mut tracker = SpaceTracker::new(source, fragment);
+    for mutation in mutations {
+        tracker
+            .apply(mutation)
+            .map_err(|reason| anyhow::anyhow!("space accounting: {reason}"))?;
+    }
+    let required_bytes = u64::try_from(tracker.peak_bytes.max(0)).unwrap_or(u64::MAX);
+    let required_inodes = u64::try_from(tracker.peak_inodes.max(0)).unwrap_or(u64::MAX);
+    Ok(SpaceEstimate {
+        required_bytes,
+        available_bytes: root_fs.available_bytes,
+        capacity_bytes: root_fs.capacity_bytes,
+        required_inodes,
+        free_inodes: root_fs.free_inodes,
+        sufficient: required_bytes <= root_fs.available_bytes
+            && required_inodes <= root_fs.free_inodes,
+    })
+}
+
+fn plan_image_inner(
+    base: &OpenedImage,
+    overlays: &[PathBuf],
+    deletions: &[String],
+) -> Result<Plan> {
+    let layers = scan_layers(overlays)?;
     let mut fs = base.base_fs().map_err(anyhow::Error::msg)?;
+    let mut warnings = Vec::new();
     let (target_arch, target_arch_source) = derive_target_arch(&mut fs);
     if target_arch.is_none() {
         warnings.push(
@@ -732,373 +2283,73 @@ pub fn plan_image(base: &OpenedImage, overlays: &[PathBuf]) -> Result<Plan> {
         );
     }
     let root_fs = base.info.root_fs.clone();
-    let fragment = u64::from(root_fs.fragment_size.max(512));
-    let block = u64::from(root_fs.block_size.max(512));
-    let mut required_bytes = 0u64;
-    let mut required_inodes = 0u64;
-    let mut changes = Vec::new();
-    let mut mutations = Vec::new();
-    let mut status_by_path: BTreeMap<String, ChangeKind> = BTreeMap::new();
-    let mut valid_elfs: Vec<(String, ElfAnalysis)> = Vec::new();
-    let mut planned_paths = BTreeSet::new();
-
-    for entry in scanned {
-        let overlay_index = Some(entry.origin + 1);
-        let overlay_root = Some(entry.overlay_root.clone());
-        let entry_kind = match entry.kind {
-            HostKind::File => EntryKind::File,
-            HostKind::Directory => EntryKind::Directory,
-            HostKind::Symlink => EntryKind::Symlink,
-            HostKind::Special => EntryKind::Special,
-        };
-        let push_change = |changes: &mut Vec<Change>,
-                           status_by_path: &mut BTreeMap<String, ChangeKind>,
-                           kind: ChangeKind,
-                           reason: Option<String>,
-                           note: Option<String>| {
-            status_by_path.insert(entry.path.clone(), kind);
-            changes.push(Change {
-                path: entry.path.clone(),
-                kind,
-                entry: entry_kind,
-                size: entry.size,
-                overlay_index,
-                overlay_root: overlay_root.clone(),
-                reason,
-                note,
-            });
-        };
-        if let Some(conflict) = entry.conflict.clone() {
-            push_change(
-                &mut changes,
-                &mut status_by_path,
-                ChangeKind::Conflicting,
-                Some(conflict),
-                entry.override_note.clone(),
-            );
-            continue;
-        }
-        if let Some(reason) = entry.invalid.clone() {
-            push_change(
-                &mut changes,
-                &mut status_by_path,
-                ChangeKind::Invalid,
-                Some(reason),
-                entry.override_note.clone(),
-            );
-            continue;
-        }
-        // Inheritance of blocked parents.
-        if let Some(parent) = parent_candidates(&entry.path)
-            .into_iter()
-            .find(|parent| status_by_path.get(parent).is_some_and(|kind| kind.blocks()))
-        {
-            let parent_kind = status_by_path
-                .get(&parent)
-                .copied()
-                .unwrap_or(ChangeKind::Conflicting);
-            push_change(
-                &mut changes,
-                &mut status_by_path,
-                parent_kind,
-                Some(format!(
-                    "parent {parent} is already {}",
-                    parent_kind.label().to_lowercase()
-                )),
-                entry.override_note.clone(),
-            );
-            continue;
-        }
-        // ELF architecture check derived from the target image.
-        if let Some(analysis) = &entry.elf {
-            if let Some(target) = target_arch
-                && analysis.arch != target
-            {
-                push_change(
-                    &mut changes,
-                    &mut status_by_path,
-                    ChangeKind::Invalid,
-                    Some(format!(
-                        "ELF architecture mismatch: binary is {}, target is {}",
-                        analysis.arch, target
-                    )),
-                    entry.override_note.clone(),
-                );
-                continue;
-            }
-            if let Some(warning) = &analysis.warning {
-                warnings.push(format!("{}: {warning}", entry.path));
-            }
-            valid_elfs.push((entry.path.clone(), analysis.clone()));
-        }
-        let base_entry = match fs.lstat(&entry.path) {
-            Ok(entry) => entry,
-            Err(reason) => {
-                push_change(
-                    &mut changes,
-                    &mut status_by_path,
-                    ChangeKind::Conflicting,
-                    Some(format!("base path cannot be traversed safely: {reason}")),
-                    entry.override_note.clone(),
-                );
-                continue;
-            }
-        };
-        let status;
-        let mut reason = None;
-        let mut mutation = None;
-        match (&base_entry, entry.kind) {
-            (BaseEntry::Missing, HostKind::Directory) => {
-                status = ChangeKind::Added;
-                required_bytes = required_bytes.saturating_add(block.max(fragment));
-                required_inodes += 1;
-                mutation = Some(Mutation::Mkdir {
-                    target: entry.path.clone(),
-                    mode: entry.mode,
-                    uid: ROOT_UID,
-                    gid: ROOT_GID,
-                    mtime: entry.mtime,
-                });
-            }
-            (BaseEntry::Missing, HostKind::File) => {
-                status = ChangeKind::Added;
-                let size = round_up(entry.size, fragment);
-                required_bytes = required_bytes.saturating_add(size);
-                required_inodes += 1;
-                mutation = Some(Mutation::PutFile {
-                    target: entry.path.clone(),
-                    host: entry
-                        .host
-                        .clone()
-                        .context("scanned file has no host path")?,
-                    mode: entry.mode,
-                    uid: ROOT_UID,
-                    gid: ROOT_GID,
-                    mtime: entry.mtime,
-                    expected_size: entry.size,
-                    expected_sha256: entry.sha256.clone().context("scanned file has no hash")?,
-                });
-            }
-            (BaseEntry::Missing, HostKind::Symlink) => {
-                status = ChangeKind::Added;
-                let link_len = entry
-                    .link
-                    .as_ref()
-                    .map_or(entry.size, |link| link.len() as u64);
-                let bytes = if link_len > 120 {
-                    round_up(link_len, fragment)
-                } else {
-                    0
-                };
-                required_bytes = required_bytes.saturating_add(bytes);
-                required_inodes += 1;
-                mutation = Some(Mutation::Symlink {
-                    target: entry.path.clone(),
-                    link: entry
-                        .link
-                        .clone()
-                        .context("scanned symlink has no target")?,
-                    uid: ROOT_UID,
-                    gid: ROOT_GID,
-                    mtime: entry.mtime,
-                });
-            }
-            (BaseEntry::Present(attr), HostKind::Directory) => match attr.kind {
-                ufs_core::FileType::Directory => {
-                    // Existing directory metadata is preserved.
-                    status = ChangeKind::Unchanged;
-                }
-                _ => {
-                    status = ChangeKind::Conflicting;
-                    reason = Some(format!(
-                        "base {} exists where overlay has a directory",
-                        raven_image::kind_name(attr.kind)
-                    ));
-                }
-            },
-            (BaseEntry::Present(attr), HostKind::File) => match attr.kind {
-                ufs_core::FileType::Regular => {
-                    let base_hash = fs.hash_regular(attr).map_err(anyhow::Error::msg)?;
-                    let same_content = attr.size == entry.size
-                        && Some(base_hash.as_str()) == entry.sha256.as_deref();
-                    let same_meta =
-                        attr.mode == entry.mode && attr.uid == ROOT_UID && attr.gid == ROOT_GID;
-                    if same_content && same_meta {
-                        status = ChangeKind::Unchanged;
-                    } else {
-                        status = ChangeKind::Replaced;
-                        let new_bytes = round_up(entry.size, fragment);
-                        let old_bytes = attr.blocks.saturating_mul(512);
-                        let delta = new_bytes.saturating_sub(old_bytes);
-                        required_bytes = required_bytes.saturating_add(delta);
-                        mutation = Some(Mutation::PutFile {
-                            target: entry.path.clone(),
-                            host: entry
-                                .host
-                                .clone()
-                                .context("scanned file has no host path")?,
-                            mode: entry.mode,
-                            uid: ROOT_UID,
-                            gid: ROOT_GID,
-                            mtime: entry.mtime,
-                            expected_size: entry.size,
-                            expected_sha256: entry
-                                .sha256
-                                .clone()
-                                .context("scanned file has no hash")?,
-                        });
-                    }
-                }
-                ufs_core::FileType::Symlink => {
-                    status = ChangeKind::Replaced;
-                    let new_bytes = round_up(entry.size, fragment);
-                    required_bytes = required_bytes.saturating_add(new_bytes);
-                    required_inodes += 1;
-                    mutation = Some(Mutation::PutFile {
-                        target: entry.path.clone(),
-                        host: entry
-                            .host
-                            .clone()
-                            .context("scanned file has no host path")?,
-                        mode: entry.mode,
-                        uid: ROOT_UID,
-                        gid: ROOT_GID,
-                        mtime: entry.mtime,
-                        expected_size: entry.size,
-                        expected_sha256: entry
-                            .sha256
-                            .clone()
-                            .context("scanned file has no hash")?,
-                    });
-                }
-                other => {
-                    status = ChangeKind::Conflicting;
-                    reason = Some(format!(
-                        "base {} cannot be replaced by a regular file",
-                        raven_image::kind_name(other)
-                    ));
-                }
-            },
-            (BaseEntry::Present(attr), HostKind::Symlink) => match attr.kind {
-                ufs_core::FileType::Directory => {
-                    status = ChangeKind::Conflicting;
-                    reason = Some("base directory cannot be replaced by a symbolic link".into());
-                }
-                ufs_core::FileType::Regular | ufs_core::FileType::Symlink => {
-                    let same = if attr.kind == ufs_core::FileType::Symlink {
-                        let current = fs.read_link(attr).map_err(anyhow::Error::msg)?;
-                        current == entry.link.clone().unwrap_or_default()
-                            && attr.uid == ROOT_UID
-                            && attr.gid == ROOT_GID
-                    } else {
-                        false
-                    };
-                    if same {
-                        status = ChangeKind::Unchanged;
-                    } else {
-                        status = ChangeKind::Replaced;
-                        let link_len = entry.link.as_ref().map_or(0, String::len) as u64;
-                        let bytes = if link_len > 120 {
-                            round_up(link_len, fragment)
-                        } else {
-                            0
-                        };
-                        required_bytes = required_bytes.saturating_add(bytes);
-                        required_inodes += 1;
-                        mutation = Some(Mutation::Symlink {
-                            target: entry.path.clone(),
-                            link: entry
-                                .link
-                                .clone()
-                                .context("scanned symlink has no target")?,
-                            uid: ROOT_UID,
-                            gid: ROOT_GID,
-                            mtime: entry.mtime,
-                        });
-                    }
-                }
-                other => {
-                    status = ChangeKind::Conflicting;
-                    reason = Some(format!(
-                        "base {} cannot be replaced by a symbolic link",
-                        raven_image::kind_name(other)
-                    ));
-                }
-            },
-            (_, HostKind::Special) => {
-                status = ChangeKind::Invalid;
-                reason = Some("unsupported special file".into());
-            }
-        }
-        if let Some(mutation) = mutation {
-            planned_paths.insert(entry.path.clone());
-            mutations.push(mutation);
-        } else if !status.blocks() {
-            planned_paths.insert(entry.path.clone());
-        }
-        push_change(
-            &mut changes,
-            &mut status_by_path,
-            status,
-            reason,
-            entry.override_note.clone(),
-        );
+    let mut planner = Planner::new(&mut fs, &root_fs, target_arch);
+    planner.warnings.append(&mut warnings);
+    for layer in &layers {
+        planner.apply_layer_removals(layer)?;
+        planner.apply_layer_entries(layer)?;
     }
-
-    // Check dynamic dependencies against the target image and planned overlay.
-    let mut missing_libraries = Vec::new();
-    let search_dirs = ["/usr/lib", "/usr/local/lib"];
-    for (elf_path, analysis) in &valid_elfs {
-        for needed in &analysis.needed {
-            let found = if needed.contains('/') {
-                let candidate = if needed.starts_with('/') {
-                    normalize_target(needed).ok()
-                } else {
-                    let parent = elf_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-                    normalize_target(&format!("{parent}/{needed}")).ok()
-                };
-                candidate.is_some_and(|path| dependency_exists(&mut fs, &planned_paths, &path))
-            } else {
-                search_dirs.iter().any(|directory| {
-                    dependency_exists(&mut fs, &planned_paths, &format!("{directory}/{needed}"))
-                })
-            };
-            if !found {
-                missing_libraries.push(format!("{elf_path}: missing dynamic library {needed}"));
-            }
-        }
-    }
-
-    mutations.sort_by(|left, right| {
-        let left_path = target_of_mutation(left);
-        let right_path = target_of_mutation(right);
-        depth_of(left_path)
-            .cmp(&depth_of(right_path))
-            .then_with(|| left_path.cmp(right_path))
-    });
-    changes.sort_by(|left, right| left.path.cmp(&right.path));
-    let space = SpaceEstimate {
-        required_bytes,
-        available_bytes: root_fs.available_bytes,
-        capacity_bytes: root_fs.capacity_bytes,
-        required_inodes,
-        free_inodes: root_fs.free_inodes,
-        sufficient: required_bytes <= root_fs.available_bytes
-            && required_inodes <= root_fs.free_inodes,
+    planner.apply_interactive_deletions(deletions)?;
+    let changes = planner.build_changes()?;
+    let elfs = planner.final_elfs()?;
+    let missing_libraries = planner.dependency_warnings(&elfs);
+    let space = {
+        let source = planner.tree.source_mut();
+        compute_space(source, &planner.mutations, &root_fs)?
     };
-    // Sanity: mutation paths must be unique.
-    debug_assert_eq!(mutation_paths(&mutations).len(), mutations.len());
     Ok(Plan {
         changes,
-        mutations,
+        mutations: planner.mutations,
         space,
         target_arch,
         target_arch_source,
-        warnings,
+        warnings: planner.warnings,
         missing_libraries,
         overlay_dirs: overlays.to_vec(),
         root_fs,
     })
+}
+
+/// Build a deterministic composition plan for ordered overlays and explicit
+/// final interactive deletion intents.
+pub fn plan_image_with_deletions(
+    base: &OpenedImage,
+    overlays: &[PathBuf],
+    deletions: &[String],
+) -> Result<Plan> {
+    if overlays.is_empty() && deletions.is_empty() {
+        bail!("at least one overlay directory or deletion intent is required");
+    }
+    plan_image_inner(base, overlays, deletions)
+}
+
+/// Alias for [`plan_image_with_deletions`] using explicit deletion-intent naming.
+pub fn plan_image_with_intents(
+    base: &OpenedImage,
+    overlays: &[PathBuf],
+    deletion_intents: &[String],
+) -> Result<Plan> {
+    plan_image_with_deletions(base, overlays, deletion_intents)
+}
+
+/// Alias for [`plan_image_with_deletions`] using delete-intent naming.
+pub fn plan_image_with_delete_intents(
+    base: &OpenedImage,
+    overlays: &[PathBuf],
+    deletion_intents: &[String],
+) -> Result<Plan> {
+    plan_image_with_deletions(base, overlays, deletion_intents)
+}
+
+/// Build a deterministic composition plan for one or more overlay directories.
+///
+/// This preserves the existing entry point and applies no interactive final
+/// deletion intents.
+pub fn plan_image(base: &OpenedImage, overlays: &[PathBuf]) -> Result<Plan> {
+    if overlays.is_empty() {
+        bail!("at least one overlay directory is required");
+    }
+    plan_image_inner(base, overlays, &[])
 }
 
 #[cfg(test)]

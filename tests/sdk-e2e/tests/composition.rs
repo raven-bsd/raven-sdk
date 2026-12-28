@@ -5,7 +5,7 @@ use raven_image::{
     BaseEntry, Mutation, SidecarState, Timespec, compose_image, load_for_flash, open_image,
     verify_image,
 };
-use raven_overlay::{ChangeKind, plan_image};
+use raven_overlay::{ChangeKind, plan_image, plan_image_with_deletions};
 use raven_sdk_e2e::{
     build_image, elf_bytes, sha256_file, write_official_sidecars, write_overlay_file,
 };
@@ -317,6 +317,7 @@ fn replacements_conflicts_and_overlay_order() {
         &DeployRequest {
             image: fixture.image.clone(),
             overlays: vec![conflict.path().join("conflict")],
+            deletions: Vec::new(),
             output: Some(out_dir.path().join("should-not-exist.img")),
             flash: false,
             device: None,
@@ -430,6 +431,7 @@ fn insufficient_ufs_space_is_reported_before_composition() {
         &DeployRequest {
             image: fixture.image.clone(),
             overlays: vec![root],
+            deletions: Vec::new(),
             output: Some(output.clone()),
             flash: false,
             device: None,
@@ -485,6 +487,7 @@ fn cancellation_existing_output_and_interrupted_runs_leave_no_success() {
         &DeployRequest {
             image: fixture.image.clone(),
             overlays: vec![overlay.path().join("cancel")],
+            deletions: Vec::new(),
             output: Some(out_dir.path().join("pipeline.img")),
             flash: false,
             device: None,
@@ -541,6 +544,7 @@ fn pipeline_save_reports_progress_and_writes_developer_metadata() {
         &DeployRequest {
             image: fixture.image.clone(),
             overlays: vec![overlay.path().join("pipe")],
+            deletions: Vec::new(),
             output: Some(output.clone()),
             flash: false,
             device: None,
@@ -577,6 +581,7 @@ fn pipeline_save_reports_progress_and_writes_developer_metadata() {
     let no_work = DeployRequest {
         image: fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: false,
         device: None,
@@ -588,6 +593,7 @@ fn pipeline_save_reports_progress_and_writes_developer_metadata() {
     let flash_without_device = DeployRequest {
         image: fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: None,
@@ -693,32 +699,49 @@ directories = [
 "#,
     )
     .unwrap();
-    let error = plan_image(&base, std::slice::from_ref(&root))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("unsupported"), "{error}");
-    assert!(error.contains("removal"), "{error}");
-    let refused = out_dir.path().join("refused.img");
-    let error = run_deploy(
+    let plan = plan_image_with_deletions(&base, std::slice::from_ref(&root), &[]).unwrap();
+    assert!(!plan.has_blocking_issues());
+    assert_eq!(plan.deleted_count(), 1);
+    assert!(
+        plan.changes
+            .iter()
+            .any(|change| change.path == "/etc/obsolete.conf"
+                && change.kind == ChangeKind::Deleted)
+    );
+    let declared = out_dir.path().join("declared.img");
+    let result = run_deploy(
         &DeployRequest {
             image: fixture.image.clone(),
             overlays: vec![root.clone()],
-            output: Some(refused.clone()),
+            deletions: Vec::new(),
+            output: Some(declared.clone()),
             flash: false,
             device: None,
         },
         &AtomicBool::new(false),
         &mut |_| {},
     )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("unsupported") || error.contains("removal"),
-        "{error}"
-    );
-    assert!(!refused.exists());
-    assert!(!checksum_path(&refused).exists());
-    assert!(!refused.with_extension("manifest.json").exists());
+    .unwrap();
+    assert!(!result.flashed);
+    let mut guest = open_image(&declared).unwrap().base_fs().unwrap();
+    assert!(matches!(
+        guest.lstat("/etc/obsolete.conf").unwrap(),
+        BaseEntry::Missing
+    ));
+    assert!(matches!(
+        guest.lstat("/etc/added.conf").unwrap(),
+        BaseEntry::Present(_)
+    ));
+    assert!(matches!(
+        guest.lstat("/.raven-overlay.toml").unwrap(),
+        BaseEntry::Missing
+    ));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(declared.with_extension("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["composition"]["schema"], 1);
+    assert_eq!(manifest["composition"]["counts"]["deleted"], 1);
+    assert_eq!(manifest["composition"]["counts"]["added"], 1);
 
     // Invalid and symlinked manifests are rejected rather than ignored.
     fs::write(root.join(".raven-overlay.toml"), "version = 2\n").unwrap();

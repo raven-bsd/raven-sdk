@@ -6,10 +6,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use raven_image::{
     COMPOSE_STAGE_COPYING, COMPOSE_STAGE_PUBLISHING, COMPOSE_STAGE_VERIFYING,
-    COMPOSE_STAGE_WRITING, ComposedImage, compose_image, human_bytes, load_for_flash, open_image,
-    verify_image,
+    COMPOSE_STAGE_WRITING, ComposeChangeRecord, ComposeCounts, ComposeProvenance, ComposedImage,
+    compose_image_with_provenance, human_bytes, load_for_flash, open_image, verify_image,
 };
-use raven_overlay::plan_image;
+use raven_overlay::{Plan, plan_image_with_deletions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -104,6 +104,8 @@ pub struct DeployRequest {
     pub image: PathBuf,
     /// Orderered overlay directories.
     pub overlays: Vec<PathBuf>,
+    /// Final interactive guest deletion intents (absolute guest paths).
+    pub deletions: Vec<String>,
     /// Optional output image path for saving a customised image.
     pub output: Option<PathBuf>,
     /// Whether to write to a physical device.
@@ -185,6 +187,40 @@ fn transfer_progress(event: crate::FlashProgress) -> PipelineProgress {
     }
 }
 
+fn compose_provenance(plan: &Plan, source_sha256: &str) -> ComposeProvenance {
+    let totals = plan.totals();
+    let counts = ComposeCounts {
+        added: totals.added,
+        replaced: totals.replaced,
+        deleted: totals.deleted,
+        unchanged: totals.unchanged,
+        conflicting: totals.conflicting,
+        invalid: totals.invalid,
+    };
+    let changes = plan
+        .changes
+        .iter()
+        .map(|change| ComposeChangeRecord {
+            action: change.kind.label().to_lowercase(),
+            path: change.path.clone(),
+            origin: change
+                .overlay_root
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .or_else(|| {
+                    (change.kind == raven_overlay::ChangeKind::Deleted)
+                        .then(|| "interactive deletion".into())
+                }),
+            reason: change.reason.clone().or_else(|| change.note.clone()),
+        })
+        .collect();
+    ComposeProvenance {
+        source_sha256: source_sha256.to_owned(),
+        counts,
+        changes,
+    }
+}
+
 /// Execute composition, verification, optional save and optional physical flash.
 ///
 /// The base image and its metadata are never modified. Composed images are
@@ -216,11 +252,12 @@ pub fn run_deploy_with(
         !request.flash || request.device.is_some(),
         "no destination device confirmed"
     );
-    if request.overlays.is_empty() && request.output.is_some() && !request.flash {
-        bail!("select at least one overlay directory to save a customised image");
+    let has_edits = !request.overlays.is_empty() || !request.deletions.is_empty();
+    if !has_edits && request.output.is_some() && !request.flash {
+        bail!("select at least one overlay directory or deletion to save a customised image");
     }
-    if request.overlays.is_empty() && !request.flash {
-        bail!("nothing to do: select an overlay or a destination card");
+    if !has_edits && !request.flash {
+        bail!("nothing to do: select an overlay, deletion or destination card");
     }
     progress(PipelineProgress {
         stage: Stage::PreparingImage,
@@ -240,7 +277,7 @@ pub fn run_deploy_with(
     let mut image_size;
     let mut overlay_operations = 0usize;
 
-    if request.overlays.is_empty() {
+    if !has_edits {
         image_sha256 = base.info.sha256.clone();
         image_size = base.info.size;
     } else {
@@ -252,7 +289,7 @@ pub fn run_deploy_with(
             bytes_per_second: 0.0,
             eta_seconds: 0.0,
         });
-        let plan = plan_image(&base, &request.overlays)
+        let plan = plan_image_with_deletions(&base, &request.overlays, &request.deletions)
             .map_err(|error| anyhow::anyhow!("overlay planning failed: {error}"))?;
         if !plan.space.sufficient {
             bail!(
@@ -302,9 +339,11 @@ pub fn run_deploy_with(
             bytes_per_second: 0.0,
             eta_seconds: 0.0,
         });
-        let result = compose_image(
+        let provenance = compose_provenance(&plan, &base.info.sha256);
+        let result = compose_image_with_provenance(
             &base,
             &plan.mutations,
+            Some(&provenance),
             &output,
             &mut |sample| {
                 progress(map_compose_progress(

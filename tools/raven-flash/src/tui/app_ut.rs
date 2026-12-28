@@ -97,8 +97,12 @@ fn complete_plan_request(app: &mut App) {
     let Some(request) = app.take_plan_request() else {
         return;
     };
-    let result = raven_overlay::plan_image(&request.base, &request.overlays)
-        .map_err(|error| error.to_string());
+    let result = raven_overlay::plan_image_with_deletions(
+        &request.base,
+        &request.overlays,
+        &request.deletions,
+    )
+    .map_err(|error| error.to_string());
     app.apply_plan_result(request, result);
 }
 
@@ -571,6 +575,7 @@ fn terminal_survives_helper_exit() {
     app.begin_deploy(DeployRequest {
         image: image.clone(),
         overlays: vec![],
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: Some(device),
@@ -1040,7 +1045,12 @@ fn stale_plan_results_cannot_reenable_save() {
     app.add_overlay(workspace.overlay_two.clone());
     let request_two = app.take_plan_request().expect("second plan request");
     assert!(app.plan_recalculation_pending());
-    let stale = raven_overlay::plan_image(&request_one.base, &request_one.overlays).unwrap();
+    let stale = raven_overlay::plan_image_with_deletions(
+        &request_one.base,
+        &request_one.overlays,
+        &request_one.deletions,
+    )
+    .unwrap();
     app.apply_plan_result(request_one, Ok(stale));
     assert!(app.plan_recalculation_pending());
     assert!(app.draft.plan.is_none());
@@ -1052,7 +1062,12 @@ fn stale_plan_results_cannot_reenable_save() {
     assert!(!save.enabled);
     assert!(save.hint.contains("recalculation in progress"));
 
-    let current = raven_overlay::plan_image(&request_two.base, &request_two.overlays).unwrap();
+    let current = raven_overlay::plan_image_with_deletions(
+        &request_two.base,
+        &request_two.overlays,
+        &request_two.deletions,
+    )
+    .unwrap();
     app.apply_plan_result(request_two, Ok(current));
     assert!(!app.plan_recalculation_pending());
     assert!(app.draft.plan.is_some());
@@ -1154,6 +1169,7 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     app.begin_deploy(DeployRequest {
         image: workspace.fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: Some(card.clone()),
@@ -1191,6 +1207,7 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     app.begin_deploy(DeployRequest {
         image: workspace.fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: Some(card.clone()),
@@ -1211,6 +1228,7 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     app.begin_deploy(DeployRequest {
         image: workspace.fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: Some(card.clone()),
@@ -1233,6 +1251,7 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     failed.begin_deploy(DeployRequest {
         image: workspace.fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: Some(card.clone()),
@@ -1254,6 +1273,7 @@ fn dedicated_result_screen_flash_another_and_safe_removal_rules() {
     cancelled.begin_deploy(DeployRequest {
         image: workspace.fixture.image.clone(),
         overlays: Vec::new(),
+        deletions: Vec::new(),
         output: None,
         flash: true,
         device: Some(card),

@@ -24,7 +24,8 @@ pub use basefs::{BaseEntry, BaseFs, fsck_slice, normalize_target};
 pub use blockio::FileSlice;
 pub use compose::{
     COMPOSE_STAGE_COPYING, COMPOSE_STAGE_PUBLISHING, COMPOSE_STAGE_VERIFYING,
-    COMPOSE_STAGE_WRITING, ComposeProgress, ComposedImage, Mutation, compose_image,
+    COMPOSE_STAGE_WRITING, ComposeChangeRecord, ComposeCounts, ComposeProgress, ComposeProvenance,
+    ComposedImage, Mutation, compose_image, compose_image_with_provenance,
 };
 pub use fat::{FatInfo, parse_boot_sector};
 pub use ufs_core::Timespec;

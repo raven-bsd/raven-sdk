@@ -90,6 +90,8 @@ pub enum ControlId {
 pub struct Draft {
     /// Ordered overlay directories.
     pub overlays: Vec<PathBuf>,
+    /// Explicit final guest deletion intents.
+    pub deletions: Vec<String>,
     /// Selected overlay index.
     pub selected_overlay: usize,
     /// Output image path (None means flash-only temporary composition).
@@ -146,6 +148,8 @@ pub struct PlanRequest {
     pub base: OpenedImage,
     /// Ordered overlays captured for this planning pass.
     pub overlays: Vec<PathBuf>,
+    /// Final interactive deletion intents for this planning pass.
+    pub deletions: Vec<String>,
 }
 
 /// One browser row.
@@ -911,7 +915,7 @@ impl App {
         self.draft.plan_error = None;
         self.plan_request = None;
         self.plan_loading = None;
-        if self.draft.overlays.is_empty() {
+        if self.draft.overlays.is_empty() && self.draft.deletions.is_empty() {
             return;
         }
         let Some(base) = &self.loaded_image else {
@@ -922,6 +926,7 @@ impl App {
             generation: self.draft_generation,
             base: base.clone(),
             overlays: self.draft.overlays.clone(),
+            deletions: self.draft.deletions.clone(),
         };
         self.plan_request = Some(request.clone());
         self.plan_loading = Some(request);
@@ -949,6 +954,7 @@ impl App {
                 && current.base.info.path == request.base.info.path
                 && current.base.info.sha256 == request.base.info.sha256
                 && current.overlays == request.overlays
+                && current.deletions == request.deletions
         });
         if !matches {
             return;
@@ -1237,6 +1243,8 @@ impl App {
     pub fn actions(&self) -> Vec<ActionItem> {
         let image = self.loaded_image.is_some();
         let overlays = !self.draft.overlays.is_empty();
+        let deletions = !self.draft.deletions.is_empty();
+        let edits = overlays || deletions;
         let planning = self.plan_recalculation_pending();
         let plan_ready = !planning
             && self
@@ -1282,8 +1290,8 @@ impl App {
             "overlay plan recalculation in progress".to_owned()
         } else if !image {
             "select a base image first".to_owned()
-        } else if !overlays {
-            "add an overlay directory first".into()
+        } else if !edits {
+            "add an overlay directory or deletion first".into()
         } else if !plan_ready {
             "overlay plan has conflicts, invalid entries or insufficient space".into()
         } else if self.draft.output.is_none() {
@@ -1292,15 +1300,15 @@ impl App {
             "compose, verify and atomically publish a customised image".into()
         };
         let save_enabled =
-            !verifying && image && overlays && plan_ready && self.draft.output.is_some();
+            !verifying && image && edits && plan_ready && self.draft.output.is_some();
         let flash_enabled =
             !verifying && image && selected_device.is_some() && device_fits && base_deployable;
         let preview_reason = if planning {
             "overlay plan recalculation in progress".into()
         } else if !image {
             "select a base image first".into()
-        } else if !overlays {
-            "add an overlay directory first".into()
+        } else if !edits {
+            "add an overlay directory or deletion first".into()
         } else if self.draft.plan.is_none() {
             self.draft
                 .plan_error
@@ -1347,7 +1355,7 @@ impl App {
             ActionItem {
                 id: ActionId::Preview,
                 label: "Preview filesystem changes".into(),
-                enabled: image && overlays && self.draft.plan.is_some(),
+                enabled: image && edits && self.draft.plan.is_some(),
                 hint: preview_reason,
             },
             ActionItem {
@@ -1491,6 +1499,7 @@ impl App {
         let request = DeployRequest {
             image,
             overlays: self.draft.overlays.clone(),
+            deletions: self.draft.deletions.clone(),
             output: Some(output),
             flash: false,
             device: None,
@@ -1598,6 +1607,7 @@ impl App {
                 let request = DeployRequest {
                     image,
                     overlays: Vec::new(),
+                    deletions: Vec::new(),
                     output: None,
                     flash: true,
                     device: Some(current),
