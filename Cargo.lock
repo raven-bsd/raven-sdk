@@ -1221,6 +1221,7 @@ dependencies = [
  "raven-image",
  "sha2",
  "tempfile",
+ "toml",
  "ufs-core",
  "ufs-mkfs",
 ]

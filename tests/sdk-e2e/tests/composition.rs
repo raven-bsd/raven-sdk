@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use raven_flash_core::{DeployRequest, Stage, run_deploy};
 use raven_image::{
-    BaseEntry, SidecarState, compose_image, load_for_flash, open_image, verify_image,
+    BaseEntry, Mutation, SidecarState, Timespec, compose_image, load_for_flash, open_image,
+    verify_image,
 };
 use raven_overlay::{ChangeKind, plan_image};
 use raven_sdk_e2e::{
@@ -12,9 +13,43 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use ufs_core::BlockIo;
 
 fn sidecar_sha(path: &Path) -> String {
     fs::read_to_string(path.with_extension("manifest.json")).unwrap()
+}
+
+fn checksum_path(path: &Path) -> std::path::PathBuf {
+    path.with_file_name(format!(
+        "{}.sha256",
+        path.file_name().unwrap().to_str().unwrap()
+    ))
+}
+
+fn add_hard_link(
+    image: &Path,
+    root_offset: u64,
+    root_size: u64,
+    parent_path: &str,
+    name: &str,
+    target_name: &str,
+) {
+    let disk = raven_image::FileSlice::open(image, root_offset, root_size, true).unwrap();
+    let mut ufs = ufs_core::Ufs::mount(disk, ufs_core::MountOptions { read_only: false }).unwrap();
+    let mut parent = ufs.root();
+    for part in parent_path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+    {
+        parent = ufs.lookup(parent, part.as_bytes()).unwrap();
+    }
+    let target = ufs.lookup(parent, target_name.as_bytes()).unwrap();
+    ufs.link(parent, name.as_bytes(), target).unwrap();
+    ufs.sync().unwrap();
+    let mut disk = ufs.unmount().unwrap();
+    disk.flush().unwrap();
+    disk.sync().unwrap();
 }
 
 fn overlay_dir(name: &str) -> tempfile::TempDir {
@@ -599,4 +634,408 @@ fn explicit_mutations_replace_symlink_with_regular_file() {
     assert_eq!(attr.kind, ufs_core::FileType::Regular);
     assert_eq!(attr.mode, 0o640);
     assert_eq!(fs.read_regular(&attr).unwrap(), b"replaced symlink\n");
+}
+
+#[test]
+fn manifests_are_excluded_and_removals_cannot_be_silently_dropped() {
+    let fixture = build_image(8 * 1024 * 1024, 183, |host| {
+        write_overlay_file(host, "etc/obsolete.conf", b"old\n", 0o644);
+    });
+    write_official_sidecars(&fixture);
+    let base = open_image(&fixture.image).unwrap();
+    let overlay = overlay_dir("manifest");
+    let root = overlay.path().join("manifest");
+    write_overlay_file(&root, "etc/added.conf", b"added\n", 0o644);
+    fs::write(root.join(".raven-overlay.toml"), "version = 1\n").unwrap();
+
+    let plan = plan_image(&base, std::slice::from_ref(&root)).unwrap();
+    assert!(!plan.has_blocking_issues());
+    assert!(
+        plan.changes
+            .iter()
+            .all(|change| change.path != "/.raven-overlay.toml"),
+        "manifest metadata leaked into guest changes"
+    );
+    let out_dir = tempfile::tempdir().unwrap();
+    let output = out_dir.path().join("manifest.img");
+    compose_image(
+        &base,
+        &plan.mutations,
+        &output,
+        &mut |_| {},
+        Some(&AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut guest = open_image(&output).unwrap().base_fs().unwrap();
+    assert_eq!(
+        guest.lstat("/.raven-overlay.toml").unwrap(),
+        BaseEntry::Missing
+    );
+    assert!(matches!(
+        guest.lstat("/etc/added.conf").unwrap(),
+        BaseEntry::Present(_)
+    ));
+
+    fs::write(
+        root.join(".raven-overlay.toml"),
+        r#"version = 1
+
+[remove]
+files = [
+    "/etc/obsolete.conf",
+    "/usr/local/bin/old-app",
+    "/var/db/hello/old.db",
+]
+
+directories = [
+    "/usr/local/share/old-app",
+]
+"#,
+    )
+    .unwrap();
+    let error = plan_image(&base, std::slice::from_ref(&root))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupported"), "{error}");
+    assert!(error.contains("removal"), "{error}");
+    let refused = out_dir.path().join("refused.img");
+    let error = run_deploy(
+        &DeployRequest {
+            image: fixture.image.clone(),
+            overlays: vec![root.clone()],
+            output: Some(refused.clone()),
+            flash: false,
+            device: None,
+        },
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("unsupported") || error.contains("removal"),
+        "{error}"
+    );
+    assert!(!refused.exists());
+    assert!(!checksum_path(&refused).exists());
+    assert!(!refused.with_extension("manifest.json").exists());
+
+    // Invalid and symlinked manifests are rejected rather than ignored.
+    fs::write(root.join(".raven-overlay.toml"), "version = 2\n").unwrap();
+    assert!(plan_image(&base, std::slice::from_ref(&root)).is_err());
+    fs::remove_file(root.join(".raven-overlay.toml")).unwrap();
+    fs::write(root.join("not-a-manifest.toml"), "version = 1\n").unwrap();
+    symlink(
+        root.join("not-a-manifest.toml"),
+        root.join(".raven-overlay.toml"),
+    )
+    .unwrap();
+    assert!(plan_image(&base, std::slice::from_ref(&root)).is_err());
+}
+
+#[test]
+fn explicit_removals_delete_files_symlinks_and_empty_directories() {
+    let fixture = build_image(8 * 1024 * 1024, 183, |host| {
+        write_overlay_file(host, "etc/keep.conf", b"keep\n", 0o644);
+        write_overlay_file(host, "etc/obsolete.conf", b"old\n", 0o600);
+        fs::create_dir_all(host.join("var/empty")).unwrap();
+        fs::create_dir_all(host.join("var/nonempty")).unwrap();
+        fs::write(host.join("var/nonempty/child"), b"child\n").unwrap();
+        symlink("/etc/keep.conf", host.join("etc/link")).unwrap();
+    });
+    let probe = open_image(&fixture.image).unwrap();
+    add_hard_link(
+        &fixture.image,
+        probe.root_offset(),
+        probe.root_size(),
+        "/etc",
+        "obsolete-hard.conf",
+        "obsolete.conf",
+    );
+    let base_sha = write_official_sidecars(&fixture);
+    let base_manifest = sidecar_sha(&fixture.image);
+    let base_checksum = fs::read(checksum_path(&fixture.image)).unwrap();
+    let base = open_image(&fixture.image).unwrap();
+    let base_gpt = base.info.gpt.clone();
+
+    let mutations = vec![
+        Mutation::Unlink {
+            target: "/etc/obsolete.conf".into(),
+            expected: ufs_core::FileType::Regular,
+        },
+        Mutation::Unlink {
+            target: "/etc/link".into(),
+            expected: ufs_core::FileType::Symlink,
+        },
+        Mutation::Rmdir {
+            target: "/var/empty".into(),
+            expected: ufs_core::FileType::Directory,
+        },
+    ];
+    let out_dir = tempfile::tempdir().unwrap();
+    let output = out_dir.path().join("removed.img");
+    let composed = compose_image(
+        &base,
+        &mutations,
+        &output,
+        &mut |_| {},
+        Some(&AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(composed.mutations, 3);
+    assert_eq!(sha256_file(&fixture.image), base_sha);
+    assert_eq!(sidecar_sha(&fixture.image), base_manifest);
+    assert_eq!(
+        fs::read(checksum_path(&fixture.image)).unwrap(),
+        base_checksum
+    );
+
+    let verified = verify_image(&output).unwrap();
+    assert_eq!(verified.info.gpt.partitions, base_gpt.partitions);
+    let base_boot = fs::read(&fixture.image).unwrap();
+    let output_bytes = fs::read(&output).unwrap();
+    let boot_start = base.info.boot.start_byte as usize;
+    let boot_end = boot_start + base.info.boot.size_bytes as usize;
+    assert_eq!(
+        base_boot[boot_start..boot_end],
+        output_bytes[boot_start..boot_end]
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&composed.manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["overlay_operations"], 3);
+
+    let mut guest = verified.base_fs().unwrap();
+    assert_eq!(
+        guest.lstat("/etc/obsolete.conf").unwrap(),
+        BaseEntry::Missing
+    );
+    assert_eq!(guest.lstat("/etc/link").unwrap(), BaseEntry::Missing);
+    assert_eq!(guest.lstat("/var/empty").unwrap(), BaseEntry::Missing);
+    let hard = match guest.lstat("/etc/obsolete-hard.conf").unwrap() {
+        BaseEntry::Present(attr) => attr,
+        BaseEntry::Missing => panic!("remaining hard link missing"),
+    };
+    assert_eq!(hard.nlink, 1);
+    assert_eq!(guest.read_regular(&hard).unwrap(), b"old\n");
+    let keep = match guest.lstat("/etc/keep.conf").unwrap() {
+        BaseEntry::Present(attr) => attr,
+        BaseEntry::Missing => panic!("symlink target missing"),
+    };
+    assert_eq!(guest.read_regular(&keep).unwrap(), b"keep\n");
+    let nonempty = match guest.lstat("/var/nonempty").unwrap() {
+        BaseEntry::Present(attr) => attr,
+        BaseEntry::Missing => panic!("unrelated directory missing"),
+    };
+    assert_eq!(nonempty.kind, ufs_core::FileType::Directory);
+    let child = match guest.lstat("/var/nonempty/child").unwrap() {
+        BaseEntry::Present(attr) => attr,
+        BaseEntry::Missing => panic!("unrelated file missing"),
+    };
+    assert_eq!(guest.read_regular(&child).unwrap(), b"child\n");
+}
+
+#[test]
+fn invalid_removals_fail_without_publication() {
+    let fixture = build_image(8 * 1024 * 1024, 183, |host| {
+        write_overlay_file(host, "etc/file.conf", b"file\n", 0o644);
+        fs::create_dir_all(host.join("var/empty")).unwrap();
+        fs::create_dir_all(host.join("var/nonempty")).unwrap();
+        fs::write(host.join("var/nonempty/child"), b"child\n").unwrap();
+        symlink("/etc", host.join("var/linkdir")).unwrap();
+    });
+    let base_sha = write_official_sidecars(&fixture);
+    let base = open_image(&fixture.image).unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let cases = vec![
+        (
+            "wrong-unlink-type",
+            Mutation::Unlink {
+                target: "/var/empty".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "directory",
+        ),
+        (
+            "wrong-rmdir-type",
+            Mutation::Rmdir {
+                target: "/etc/file.conf".into(),
+                expected: ufs_core::FileType::Directory,
+            },
+            "expected directory",
+        ),
+        (
+            "wrong-expected-rmdir",
+            Mutation::Rmdir {
+                target: "/var/empty".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "expected type",
+        ),
+        (
+            "symlink-parent",
+            Mutation::Unlink {
+                target: "/var/linkdir/file.conf".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "not a directory",
+        ),
+        (
+            "nonempty-directory",
+            Mutation::Rmdir {
+                target: "/var/nonempty".into(),
+                expected: ufs_core::FileType::Directory,
+            },
+            "not empty",
+        ),
+        (
+            "traversal",
+            Mutation::Unlink {
+                target: "/etc/../etc/file.conf".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "traversal",
+        ),
+        (
+            "relative",
+            Mutation::Unlink {
+                target: "etc/file.conf".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "absolute",
+        ),
+        (
+            "root-unlink",
+            Mutation::Unlink {
+                target: "/".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "root",
+        ),
+        (
+            "root-rmdir",
+            Mutation::Rmdir {
+                target: "/".into(),
+                expected: ufs_core::FileType::Directory,
+            },
+            "root",
+        ),
+        (
+            "missing",
+            Mutation::Unlink {
+                target: "/etc/missing.conf".into(),
+                expected: ufs_core::FileType::Regular,
+            },
+            "does not exist",
+        ),
+    ];
+    for (name, mutation, needle) in cases {
+        let output = out_dir.path().join(format!("{name}.img"));
+        let error = compose_image(
+            &base,
+            std::slice::from_ref(&mutation),
+            &output,
+            &mut |_| {},
+            Some(&AtomicBool::new(false)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(needle),
+            "{name}: expected {needle:?} in error {error:?}"
+        );
+        assert!(!output.exists(), "{name}: published output");
+        assert!(
+            !checksum_path(&output).exists(),
+            "{name}: published checksum"
+        );
+        assert!(
+            !output.with_extension("manifest.json").exists(),
+            "{name}: published manifest"
+        );
+    }
+    assert!(fs::read_dir(out_dir.path()).unwrap().next().is_none());
+    assert_eq!(sha256_file(&fixture.image), base_sha);
+    let mut guest = open_image(&fixture.image).unwrap().base_fs().unwrap();
+    assert!(matches!(
+        guest.lstat("/etc/file.conf").unwrap(),
+        BaseEntry::Present(_)
+    ));
+    assert!(matches!(
+        guest.lstat("/var/empty").unwrap(),
+        BaseEntry::Present(_)
+    ));
+}
+
+#[test]
+fn verification_uses_final_state_for_replacement_and_subtree_removal() {
+    let fixture = build_image(8 * 1024 * 1024, 183, |host| {
+        write_overlay_file(host, "etc/replace.conf", b"old\n", 0o600);
+        write_overlay_file(host, "var/subtree/child", b"child\n", 0o644);
+        fs::create_dir_all(host.join("var/subtree/empty")).unwrap();
+    });
+    write_official_sidecars(&fixture);
+    let base = open_image(&fixture.image).unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    let replacement = source_dir.path().join("replace.conf");
+    fs::write(&replacement, b"new content\n").unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    let replacement_sha = sha256_file(&replacement);
+    let mutations = vec![
+        Mutation::Unlink {
+            target: "/etc/replace.conf".into(),
+            expected: ufs_core::FileType::Regular,
+        },
+        Mutation::PutFile {
+            target: "/etc/replace.conf".into(),
+            host: replacement,
+            mode: 0o640,
+            uid: 0,
+            gid: 0,
+            mtime: Timespec::default(),
+            expected_size: 12,
+            expected_sha256: replacement_sha,
+        },
+        Mutation::Unlink {
+            target: "/var/subtree/child".into(),
+            expected: ufs_core::FileType::Regular,
+        },
+        Mutation::Rmdir {
+            target: "/var/subtree/empty".into(),
+            expected: ufs_core::FileType::Directory,
+        },
+        Mutation::Rmdir {
+            target: "/var/subtree".into(),
+            expected: ufs_core::FileType::Directory,
+        },
+        Mutation::Mkdir {
+            target: "/var/transient".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: Timespec::default(),
+        },
+        Mutation::Rmdir {
+            target: "/var/transient".into(),
+            expected: ufs_core::FileType::Directory,
+        },
+    ];
+    let out_dir = tempfile::tempdir().unwrap();
+    let output = out_dir.path().join("final-state.img");
+    compose_image(
+        &base,
+        &mutations,
+        &output,
+        &mut |_| {},
+        Some(&AtomicBool::new(false)),
+    )
+    .unwrap();
+    let verified = verify_image(&output).unwrap();
+    let mut guest = verified.base_fs().unwrap();
+    let replaced = match guest.lstat("/etc/replace.conf").unwrap() {
+        BaseEntry::Present(attr) => attr,
+        BaseEntry::Missing => panic!("replacement missing"),
+    };
+    assert_eq!(guest.read_regular(&replaced).unwrap(), b"new content\n");
+    assert_eq!(guest.lstat("/var/subtree").unwrap(), BaseEntry::Missing);
+    assert_eq!(guest.lstat("/var/transient").unwrap(), BaseEntry::Missing);
 }

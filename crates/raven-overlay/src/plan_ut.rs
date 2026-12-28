@@ -61,3 +61,23 @@ fn parent_candidates_walk_to_root() {
     );
     assert!(parent_candidates("/top").is_empty());
 }
+
+#[test]
+fn overlay_manifest_metadata_is_not_a_guest_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(crate::manifest::OVERLAY_MANIFEST_FILENAME),
+        "version = 1\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+    std::fs::write(dir.path().join("etc/hello.conf"), b"hello\n").unwrap();
+    let scanned = scan_overlay(dir.path(), 0).unwrap();
+    assert!(
+        scanned
+            .iter()
+            .all(|entry| entry.path != "/.raven-overlay.toml"),
+        "metadata file leaked into overlay scan"
+    );
+    assert!(scanned.iter().any(|entry| entry.path == "/etc/hello.conf"));
+}

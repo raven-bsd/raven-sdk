@@ -90,6 +90,20 @@ pub enum Mutation {
         /// Modification time.
         mtime: Timespec,
     },
+    /// Remove a regular file or symbolic link without following it.
+    Unlink {
+        /// Absolute target path.
+        target: String,
+        /// Entry type that must exist at the final component before removal.
+        expected: ufs_core::FileType,
+    },
+    /// Remove an empty directory without following links.
+    Rmdir {
+        /// Absolute target path.
+        target: String,
+        /// Entry type that must exist at the final component (must be a directory).
+        expected: ufs_core::FileType,
+    },
 }
 
 /// Successful composition result.
@@ -318,6 +332,26 @@ fn replace_existing_for_file<D: ufs_core::BlockIo>(
     }
 }
 
+fn ensure_directory_empty<D: ufs_core::BlockIo>(
+    ufs: &mut ufs_core::Ufs<D>,
+    ino: ufs_core::Ino,
+    target: &str,
+) -> Result<(), String> {
+    let mut nonempty = false;
+    ufs.readdir(ino, 0, &mut |entry, _| {
+        if entry.name.as_slice() != b"." && entry.name.as_slice() != b".." {
+            nonempty = true;
+            return false;
+        }
+        true
+    })
+    .map_err(|error| format!("readdir {target}: {error}"))?;
+    if nonempty {
+        return Err(format!("{target} is not empty"));
+    }
+    Ok(())
+}
+
 fn apply_mutations(
     base: &OpenedImage,
     temp_path: &Path,
@@ -464,6 +498,80 @@ fn apply_mutations(
                     .map_err(|error| anyhow::anyhow!("symlink {target}: {error}"))?;
                 set_attrs(&mut ufs, ino, 0o777, *uid, *gid, *mtime).map_err(anyhow::Error::msg)?;
             }
+            Mutation::Unlink { target, expected } => {
+                if *expected == ufs_core::FileType::Directory {
+                    bail!("unlink {target}: expected type cannot be a directory (use rmdir)");
+                }
+                if !matches!(
+                    *expected,
+                    ufs_core::FileType::Regular | ufs_core::FileType::Symlink
+                ) {
+                    bail!(
+                        "unlink {target}: unsupported expected entry type {}",
+                        crate::kind_name(*expected)
+                    );
+                }
+                let (parents, name) = parent_and_name(target).map_err(anyhow::Error::msg)?;
+                let parent =
+                    resolve_parent(&mut ufs, &parents, target).map_err(anyhow::Error::msg)?;
+                let ino = match ufs.lookup(parent, name.as_bytes()) {
+                    Ok(ino) => ino,
+                    Err(ufs_core::UfsError::NotFound) => {
+                        bail!("unlink {target}: target does not exist")
+                    }
+                    Err(error) => bail!("lookup {target}: {error}"),
+                };
+                let attr = ufs
+                    .getattr(ino)
+                    .map_err(|error| anyhow::anyhow!("stat {target}: {error}"))?;
+                if attr.kind == ufs_core::FileType::Directory {
+                    bail!("{target} is a directory and cannot be unlinked");
+                }
+                if attr.kind != *expected {
+                    bail!(
+                        "{target} is a {}, expected {}",
+                        crate::kind_name(attr.kind),
+                        crate::kind_name(*expected)
+                    );
+                }
+                ufs.unlink(parent, name.as_bytes())
+                    .map_err(|error| anyhow::anyhow!("unlink {target}: {error}"))?;
+                // `inactive` reclaims only zero-link inodes, preserving other hard links.
+                ufs.inactive(ino)
+                    .map_err(|error| anyhow::anyhow!("reclaim {target}: {error}"))?;
+            }
+            Mutation::Rmdir { target, expected } => {
+                if *expected != ufs_core::FileType::Directory {
+                    bail!(
+                        "rmdir {target}: expected type must be directory, got {}",
+                        crate::kind_name(*expected)
+                    );
+                }
+                let (parents, name) = parent_and_name(target).map_err(anyhow::Error::msg)?;
+                let parent =
+                    resolve_parent(&mut ufs, &parents, target).map_err(anyhow::Error::msg)?;
+                let ino = match ufs.lookup(parent, name.as_bytes()) {
+                    Ok(ino) => ino,
+                    Err(ufs_core::UfsError::NotFound) => {
+                        bail!("rmdir {target}: target does not exist")
+                    }
+                    Err(error) => bail!("lookup {target}: {error}"),
+                };
+                let attr = ufs
+                    .getattr(ino)
+                    .map_err(|error| anyhow::anyhow!("stat {target}: {error}"))?;
+                if attr.kind != ufs_core::FileType::Directory {
+                    bail!(
+                        "{target} is a {}, expected directory",
+                        crate::kind_name(attr.kind)
+                    );
+                }
+                ensure_directory_empty(&mut ufs, ino, target).map_err(anyhow::Error::msg)?;
+                ufs.rmdir(parent, name.as_bytes())
+                    .map_err(|error| anyhow::anyhow!("rmdir {target}: {error}"))?;
+                ufs.inactive(ino)
+                    .map_err(|error| anyhow::anyhow!("reclaim {target}: {error}"))?;
+            }
         }
     }
     check_cancel(cancel)?;
@@ -534,10 +642,86 @@ fn validate_unchanged_layout(
     Ok(gpt.partitions)
 }
 
+fn mutation_target(mutation: &Mutation) -> &str {
+    match mutation {
+        Mutation::Mkdir { target, .. }
+        | Mutation::PutFile { target, .. }
+        | Mutation::Symlink { target, .. }
+        | Mutation::Unlink { target, .. }
+        | Mutation::Rmdir { target, .. } => target,
+    }
+}
+
+fn path_within(ancestor: &str, path: &str) -> bool {
+    path == ancestor
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn parent_of(target: &str) -> Result<String, String> {
+    let (parents, _) = parent_and_name(target)?;
+    if parents.is_empty() {
+        Ok("/".into())
+    } else {
+        Ok(format!("/{}", parents.join("/")))
+    }
+}
+
+fn has_explicit_removed_ancestor(mutations: &[Mutation], target: &str) -> bool {
+    mutations.iter().any(|mutation| match mutation {
+        Mutation::Rmdir {
+            target: ancestor, ..
+        } => ancestor != target && path_within(ancestor, target),
+        _ => false,
+    })
+}
+
+fn verify_absent(fs: &mut BaseFs, mutations: &[Mutation], target: &str) -> Result<()> {
+    match fs.lstat(target).map_err(anyhow::Error::msg)? {
+        BaseEntry::Present(_) => bail!("read-back {target}: entry still exists"),
+        BaseEntry::Missing => {
+            // A missing final component is valid only when its parent still
+            // exists, or when an ancestor directory was explicitly removed.
+            let parent = parent_of(target).map_err(anyhow::Error::msg)?;
+            match fs.lstat(&parent).map_err(anyhow::Error::msg)? {
+                BaseEntry::Present(attr) if attr.kind == ufs_core::FileType::Directory => Ok(()),
+                BaseEntry::Present(_) => {
+                    bail!("read-back {target}: parent {parent} is not a directory")
+                }
+                BaseEntry::Missing => {
+                    if has_explicit_removed_ancestor(mutations, target) {
+                        Ok(())
+                    } else {
+                        bail!(
+                            "read-back {target}: missing ancestor {parent} was not explicitly removed"
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn verify_mutations(base: &OpenedImage, temp_path: &Path, mutations: &[Mutation]) -> Result<()> {
     let mut fs = BaseFs::open(temp_path, base.root_offset(), base.root_size())
         .map_err(anyhow::Error::msg)?;
-    for mutation in mutations {
+    for (index, mutation) in mutations.iter().enumerate() {
+        let target = mutation_target(mutation);
+        // Later operations on the same path determine its final state.
+        let superseded_same_path = mutations[index + 1..]
+            .iter()
+            .any(|later| mutation_target(later) == target);
+        // A later explicit subtree removal also determines the final state.
+        let superseded_by_subtree = mutations[index + 1..].iter().any(|later| match later {
+            Mutation::Rmdir {
+                target: ancestor, ..
+            } => ancestor != target && path_within(ancestor, target),
+            _ => false,
+        });
+        if superseded_same_path || superseded_by_subtree {
+            continue;
+        }
         match mutation {
             Mutation::Mkdir {
                 target,
@@ -614,6 +798,9 @@ fn verify_mutations(base: &OpenedImage, temp_path: &Path, mutations: &[Mutation]
                 }
                 BaseEntry::Missing => bail!("read-back {target}: symlink missing"),
             },
+            Mutation::Unlink { target, .. } | Mutation::Rmdir { target, .. } => {
+                verify_absent(&mut fs, mutations, target)?;
+            }
         }
     }
     Ok(())

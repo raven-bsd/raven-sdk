@@ -17,6 +17,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::elf::{ElfAnalysis, ElfArch, analyze_elf, is_elf, parse_arch};
+use crate::manifest::{OVERLAY_MANIFEST_FILENAME, OverlayManifest, load_overlay_manifest};
 
 const ROOT_UID: u32 = 0;
 const ROOT_GID: u32 = 0;
@@ -407,6 +408,9 @@ fn walk_overlay(
         } else {
             format!("{relative}/{name_text}")
         };
+        if relative.is_empty() && name_text == OVERLAY_MANIFEST_FILENAME {
+            continue;
+        }
         let target = normalize_target(&format!("/{rel}"))
             .map_err(|reason| anyhow::anyhow!("unsafe overlay path: {reason}"))?;
         if relative.is_empty()
@@ -536,7 +540,10 @@ fn walk_overlay(
     Ok(())
 }
 
-fn scan_overlay(root: &Path, origin: usize) -> Result<Vec<Scanned>> {
+fn scan_overlay_with_manifest(
+    root: &Path,
+    origin: usize,
+) -> Result<(Vec<Scanned>, Option<OverlayManifest>)> {
     let metadata = fs::symlink_metadata(root)
         .with_context(|| format!("overlay directory not accessible: {}", root.display()))?;
     if metadata.file_type().is_symlink() {
@@ -547,16 +554,29 @@ fn scan_overlay(root: &Path, origin: usize) -> Result<Vec<Scanned>> {
         "overlay path is not a directory: {}",
         root.display()
     );
+    let manifest = load_overlay_manifest(root)?;
     let mut out = Vec::new();
     walk_overlay(root, root, "", origin, &mut out)?;
-    Ok(out)
+    Ok((out, manifest))
 }
 
-fn merge_overlays(overlays: &[PathBuf]) -> Result<(Vec<Scanned>, Vec<String>)> {
+#[cfg(test)]
+fn scan_overlay(root: &Path, origin: usize) -> Result<Vec<Scanned>> {
+    Ok(scan_overlay_with_manifest(root, origin)?.0)
+}
+
+type MergedOverlays = (Vec<Scanned>, Vec<String>, Vec<(usize, OverlayManifest)>);
+
+fn merge_overlays(overlays: &[PathBuf]) -> Result<MergedOverlays> {
     let mut merged: BTreeMap<String, Scanned> = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut manifests = Vec::new();
     for (index, root) in overlays.iter().enumerate() {
-        for mut entry in scan_overlay(root, index)? {
+        let (entries, manifest) = scan_overlay_with_manifest(root, index)?;
+        if let Some(manifest) = manifest {
+            manifests.push((index, manifest));
+        }
+        for mut entry in entries {
             if let Some(previous) = merged.get(&entry.path) {
                 let previous_type = previous.kind;
                 let current_type = entry.kind;
@@ -590,7 +610,7 @@ fn merge_overlays(overlays: &[PathBuf]) -> Result<(Vec<Scanned>, Vec<String>)> {
             merged.insert(entry.path.clone(), entry);
         }
     }
-    Ok((merged.into_values().collect(), warnings))
+    Ok((merged.into_values().collect(), warnings, manifests))
 }
 
 /// Derive the target ELF architecture from regular ELF files in the image.
@@ -654,7 +674,9 @@ fn target_of_mutation(mutation: &Mutation) -> &str {
     match mutation {
         Mutation::Mkdir { target, .. }
         | Mutation::PutFile { target, .. }
-        | Mutation::Symlink { target, .. } => target,
+        | Mutation::Symlink { target, .. }
+        | Mutation::Unlink { target, .. }
+        | Mutation::Rmdir { target, .. } => target,
     }
 }
 
@@ -690,7 +712,17 @@ pub fn plan_image(base: &OpenedImage, overlays: &[PathBuf]) -> Result<Plan> {
     if overlays.is_empty() {
         bail!("at least one overlay directory is required");
     }
-    let (scanned, mut warnings) = merge_overlays(overlays)?;
+    let (scanned, mut warnings, manifests) = merge_overlays(overlays)?;
+    for (index, manifest) in manifests {
+        if !manifest.remove.is_empty() {
+            bail!(
+                "overlay #{} declares {} unsupported removal declaration(s) in {}; removal planning is not implemented yet",
+                index + 1,
+                manifest.remove.len(),
+                OVERLAY_MANIFEST_FILENAME
+            );
+        }
+    }
     let mut fs = base.base_fs().map_err(anyhow::Error::msg)?;
     let (target_arch, target_arch_source) = derive_target_arch(&mut fs);
     if target_arch.is_none() {
