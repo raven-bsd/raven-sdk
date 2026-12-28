@@ -1138,6 +1138,13 @@ fn query(file: &File, request: libc::c_ulong) -> Result<u64> {
     }
     Ok(value)
 }
+pub(super) fn sync_batch(file: &File) -> Result<()> {
+    // fdatasync makes the submitted batch durable without the final cache
+    // invalidation, which is only needed once the whole write stage is done.
+    file.sync_data()?;
+    Ok(())
+}
+
 pub(super) fn flush(file: &File) -> Result<()> {
     file.sync_all()?;
     // SAFETY: BLKFLSBUF takes no pointer; invalidate cached reads on this exclusive fd.

@@ -25,7 +25,7 @@ pub use raven_image::{
     FlashImage, ImageInfo, human_bytes, load_for_flash, open_image, verify_image,
 };
 pub use raven_overlay::plan_image;
-pub use transfer::{TransferPhase, TransferProgress};
+pub use transfer::{TransferPhase, TransferPolicy, TransferProgress};
 
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
@@ -376,6 +376,7 @@ pub fn flash_bytes_checked(
         bytes,
         card.capacity(),
         |handle| card.check(handle),
+        |handle| linux::sync_batch(handle),
         |handle| linux::flush(handle),
         &mut |sample| {
             let stage = match sample.phase {
