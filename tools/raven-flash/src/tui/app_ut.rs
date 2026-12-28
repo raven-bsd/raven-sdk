@@ -93,11 +93,21 @@ fn complete_image_request(app: &mut App) {
     app.apply_image_result(request, result);
 }
 
+fn complete_plan_request(app: &mut App) {
+    let Some(request) = app.take_plan_request() else {
+        return;
+    };
+    let result = raven_overlay::plan_image(&request.base, &request.overlays)
+        .map_err(|error| error.to_string());
+    app.apply_plan_result(request, result);
+}
+
 fn ready_app(sidecars: bool) -> (Workspace, App) {
     let workspace = workspace(183, sidecars);
     let mut app = base_app();
     app.select_image(workspace.fixture.image.clone());
     app.add_overlay(workspace.overlay_one.clone());
+    complete_plan_request(&mut app);
     (workspace, app)
 }
 
@@ -190,7 +200,7 @@ fn browser_direct_path_and_errors_do_not_change_selection() {
 fn overlay_add_reorder_remove_and_preview_transitions() {
     let (workspace, mut app) = ready_app(false);
     app.add_overlay(workspace.overlay_two.clone());
-    app.recompute_plan();
+    complete_plan_request(&mut app);
     assert_eq!(app.draft.overlays.len(), 2);
     let plan = app.draft.plan.as_ref().unwrap();
     let conflict = plan
@@ -205,6 +215,7 @@ fn overlay_add_reorder_remove_and_preview_transitions() {
     activate_action(&mut app, ActionId::MoveOverlayUp);
     assert_eq!(app.draft.overlays[0], workspace.overlay_two);
     assert_eq!(app.draft.selected_overlay, 0);
+    complete_plan_request(&mut app);
 
     activate_action(&mut app, ActionId::Preview);
     assert_eq!(app.screen, Screen::Preview);
@@ -216,6 +227,7 @@ fn overlay_add_reorder_remove_and_preview_transitions() {
 
     activate_action(&mut app, ActionId::RemoveOverlay);
     assert_eq!(app.draft.overlays, vec![workspace.overlay_one.clone()]);
+    complete_plan_request(&mut app);
     assert!(app.draft.plan.is_some());
 
     // Removing the final overlay clears the plan.
@@ -240,6 +252,7 @@ fn preview_shows_conflicting_and_invalid_entries_as_blocking() {
     let bad_root = bad.path().join("bad");
     write_overlay_file(&bad_root, "usr", b"file where dir exists\n", 0o644);
     app.add_overlay(bad_root.clone());
+    complete_plan_request(&mut app);
     let plan = app.draft.plan.as_ref().unwrap();
     assert!(plan.has_blocking_issues());
     assert!(plan.changes.iter().any(
@@ -461,19 +474,20 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     assert!(lines.contains(saved.to_str().unwrap()));
     assert!(lines.contains("No card was written"));
     assert!(!lines.contains("Remove the card"));
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(app.image_info().unwrap().path, original);
-    assert_eq!(app.draft.overlays.len(), 1);
-    press(&mut app, KeyCode::Char('s'));
-    complete_image_request(&mut app);
     assert_eq!(app.image_info().unwrap().path, saved);
     assert!(app.direct_custom());
     assert_eq!(app.tab, Tab::Flash);
     assert_eq!(app.focus(), ControlId::DeviceList);
     assert_eq!(app.selected_device, None);
     assert!(app.draft.overlays.is_empty() && app.draft.plan.is_none());
+    assert!(app.draft.output.is_none());
+    assert!(!saved.to_string_lossy().contains("-custom-custom.img"));
     assert!(app.take_worker_request().is_none());
     assert!(app.take_discovery_request().is_none());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.image_info().unwrap().path, saved);
+    assert!(app.draft.overlays.is_empty());
+    assert_ne!(saved, original);
     app.open_browser(BrowserPurpose::Image);
     let row = app
         .browser_state()
@@ -652,7 +666,7 @@ fn progress_tracks_stages_cancellation_and_persistent_results() {
     assert!(app.cancel_flag.as_ref().unwrap().load(Ordering::Relaxed));
 
     // Once writing begins, cancellation is refused.
-    let (_, mut writing_app) = ready_app(true);
+    let (_writing_workspace, mut writing_app) = ready_app(true);
     activate_action(&mut writing_app, ActionId::Save);
     writing_app.apply_progress(PipelineProgress {
         stage: Stage::Writing,
@@ -666,14 +680,9 @@ fn progress_tracks_stages_cancellation_and_persistent_results() {
     assert!(!writing_app.progress.as_ref().unwrap().cancel_requested);
     assert!(writing_app.notice.as_deref().unwrap().contains("not safe"));
 
-    let result = DeployResult {
-        image_path: output.clone(),
-        composed: None,
-        flashed: false,
-        image_sha256: "a".repeat(64),
-        image_size: 1024,
-        overlay_operations: 2,
-    };
+    let save_request = writing_app.take_worker_request().unwrap();
+    let result =
+        raven_flash_core::run_deploy(&save_request, &AtomicBool::new(false), &mut |_| {}).unwrap();
     writing_app.finish_deploy(Ok(result));
     let Some(Modal::Result { success, title, .. }) = writing_app.modal.clone() else {
         panic!("result modal");
@@ -1025,6 +1034,107 @@ fn unverified_images_expose_details_without_enabling_deployment() {
 }
 
 #[test]
+fn stale_plan_results_cannot_reenable_save() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    app.add_overlay(workspace.overlay_one.clone());
+    let request_one = app.take_plan_request().expect("first plan request");
+    app.add_overlay(workspace.overlay_two.clone());
+    let request_two = app.take_plan_request().expect("second plan request");
+    assert!(app.plan_recalculation_pending());
+    let stale = raven_overlay::plan_image(&request_one.base, &request_one.overlays).unwrap();
+    app.apply_plan_result(request_one, Ok(stale));
+    assert!(app.plan_recalculation_pending());
+    assert!(app.draft.plan.is_none());
+    let save = app
+        .actions()
+        .into_iter()
+        .find(|action| action.id == ActionId::Save)
+        .unwrap();
+    assert!(!save.enabled);
+    assert!(save.hint.contains("recalculation in progress"));
+
+    let current = raven_overlay::plan_image(&request_two.base, &request_two.overlays).unwrap();
+    app.apply_plan_result(request_two, Ok(current));
+    assert!(!app.plan_recalculation_pending());
+    assert!(app.draft.plan.is_some());
+    assert!(
+        app.actions()
+            .iter()
+            .find(|action| action.id == ActionId::Save)
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn default_output_names_never_collide_or_double_custom() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("demo.img");
+    fs::write(&source, b"x").unwrap();
+    let first = default_output_for(&source).unwrap();
+    assert_eq!(first.file_name().unwrap(), "demo-custom.img");
+    assert_eq!(first, dir.path().join("demo-custom.img"));
+    fs::write(dir.path().join("demo-custom.img.sha256"), b"occupied").unwrap();
+    let second = default_output_for(&source).unwrap();
+    assert_eq!(second.file_name().unwrap(), "demo-custom-2.img");
+    fs::write(dir.path().join("demo-custom-2.manifest.json"), b"occupied").unwrap();
+    let third = default_output_for(&source).unwrap();
+    assert_eq!(third.file_name().unwrap(), "demo-custom-3.img");
+
+    let existing_custom = dir.path().join("demo-custom.img");
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let custom_source = fresh_dir.path().join("demo-custom.img");
+    fs::write(&custom_source, b"x").unwrap();
+    assert_eq!(
+        default_output_for(&custom_source)
+            .unwrap()
+            .file_name()
+            .unwrap(),
+        "demo-custom-2.img"
+    );
+    let numbered_source = fresh_dir.path().join("demo-custom-2.img");
+    fs::write(&numbered_source, b"x").unwrap();
+    assert_eq!(
+        default_output_for(&numbered_source)
+            .unwrap()
+            .file_name()
+            .unwrap(),
+        "demo-custom-3.img"
+    );
+    let _ = existing_custom;
+}
+
+#[test]
+fn failed_published_copy_verification_preserves_editing_state() {
+    let (workspace, mut app) = ready_app(true);
+    let original = app.image_info().unwrap().path.clone();
+    activate_action(&mut app, ActionId::Save);
+    let request = app.take_worker_request().unwrap();
+    let mut result =
+        raven_flash_core::run_deploy(&request, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    result.image_sha256 = "0".repeat(64);
+    app.finish_deploy(Ok(result));
+    let Some(Modal::Result {
+        success,
+        title,
+        lines,
+    }) = app.modal.clone()
+    else {
+        panic!("verification failure modal");
+    };
+    assert!(!success);
+    assert!(title.contains("verification failed"));
+    assert!(lines.join("\n").contains("No incomplete output"));
+    assert_eq!(app.image_info().unwrap().path, original);
+    assert_eq!(app.draft.overlays.len(), 1);
+    assert!(app.draft.output.is_some());
+    assert_eq!(workspace.fixture.image, original);
+    assert!(app.saved_copy.is_none());
+}
+
+#[test]
 fn browser_popup_uses_history_hides_sidecars_and_recovers_missing_recent() {
     use crate::tui::history::{DirectorySlot, HistoryStore};
 
@@ -1160,7 +1270,7 @@ fn draft_edits_are_separate_from_loaded_image_and_deployment() {
     app.move_overlay(1, true);
     app.remove_overlay(1);
     app.draft.output = Some(workspace.fixture.image.with_file_name("draft-only.img"));
-    app.recompute_plan();
+    complete_plan_request(&mut app);
 
     assert_eq!(app.image_info().unwrap().path, image.path);
     assert_eq!(app.image_info().unwrap().sha256, image.sha256);

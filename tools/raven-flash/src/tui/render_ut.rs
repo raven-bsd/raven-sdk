@@ -33,6 +33,15 @@ fn complete_image_request(app: &mut App) {
     app.apply_image_result(request, result);
 }
 
+fn complete_plan_request(app: &mut App) {
+    let Some(request) = app.take_plan_request() else {
+        return;
+    };
+    let result = raven_overlay::plan_image(&request.base, &request.overlays)
+        .map_err(|error| error.to_string());
+    app.apply_plan_result(request, result);
+}
+
 fn render_terminal(app: &App, width: u16, height: u16) -> Terminal<TestBackend> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -118,6 +127,7 @@ fn app_with_plan(sidecars: bool) -> (tempfile::TempDir, tempfile::TempDir, App) 
         .unwrap();
     }
     app.select_image(image);
+    complete_plan_request(&mut app);
     (keep, overlay_dir, app)
 }
 
@@ -152,7 +162,7 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     assert!(dashboard.contains("/examples"));
     assert!(dashboard.contains("s: verify and open latest saved copy"));
     let text = render_app(&app, 80, 24);
-    assert!(text.contains("Use saved image"));
+    assert!(text.contains("Enter / Esc: close"));
     assert!(text.contains("No card was written"));
     assert!(text.contains("ravenbsd-rpi4-0.1-release-custom.img"));
     assert!(!text.contains("Remove the card"));
@@ -273,6 +283,35 @@ fn flash_dashboard_has_single_destination_action_and_disabled_reasons() {
 
     app.set_devices(vec![card.clone(), card], None);
     assert!(app.selected_device.is_none());
+}
+
+#[test]
+fn customise_tab_shows_summary_without_permanent_diff() {
+    let (image_dir, _overlay_dir, mut app) = app_with_plan(true);
+    app.set_focus(ControlId::OverlayList);
+    assert_eq!(app.tab, crate::tui::app::Tab::Customise);
+    for (width, height) in [(80, 24), (120, 40)] {
+        let text = render_app(&app, width, height);
+        assert!(text.contains("Source image"));
+        assert!(text.contains("Overlays"));
+        assert!(text.contains("Image filesystem"));
+        assert!(text.contains("Inodes:"));
+        assert!(text.contains("warnings"));
+        assert!(text.contains("Output image"));
+        assert!(text.contains("Save image"));
+        assert!(!text.contains("Destination"));
+        assert!(!text.contains("Media information"));
+        assert!(!text.contains("Changes //"));
+    }
+    let pending = std::fs::read(app.image_info().unwrap().path.as_path()).unwrap();
+    app.on_key(key(KeyCode::Left));
+    assert_eq!(app.tab, crate::tui::app::Tab::Flash);
+    assert_eq!(app.draft.overlays.len(), 1);
+    assert_eq!(
+        std::fs::read(app.image_info().unwrap().path.as_path()).unwrap(),
+        pending
+    );
+    let _ = image_dir;
 }
 
 #[test]

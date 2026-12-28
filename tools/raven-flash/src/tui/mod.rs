@@ -7,13 +7,14 @@
 pub mod app;
 pub mod browser;
 pub mod chrome;
+pub mod customise;
 pub mod flash_tab;
 pub mod history;
 pub mod render;
 pub mod theme;
 
 use crate::device_session::Session;
-use app::{App, ImageRequest, Modal};
+use app::{App, ImageRequest, Modal, PlanRequest};
 use crossterm::{
     event::{self, Event, KeyEventKind},
     terminal::{
@@ -25,6 +26,7 @@ use raven_flash_core::{
     run_deploy_with,
 };
 use raven_image::{OpenedImage, open_image};
+use raven_overlay::{Plan, plan_image};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::collections::BTreeMap;
 use std::io;
@@ -84,6 +86,30 @@ fn spawn_image_worker(request: ImageRequest) -> ImageWorker {
 }
 
 fn finish_image_worker(mut worker: ImageWorker) {
+    if let Some(handle) = worker.handle.take() {
+        let _ = handle.join();
+    }
+}
+
+struct PlanWorker {
+    receiver: Receiver<(PlanRequest, Result<Plan, String>)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn spawn_plan_worker(request: PlanRequest) -> PlanWorker {
+    let (sender, receiver) = channel();
+    let handle = thread::spawn(move || {
+        let result =
+            plan_image(&request.base, &request.overlays).map_err(|error| error.to_string());
+        let _ = sender.send((request, result));
+    });
+    PlanWorker {
+        receiver,
+        handle: Some(handle),
+    }
+}
+
+fn finish_plan_worker(mut worker: PlanWorker) {
     if let Some(handle) = worker.handle.take() {
         let _ = handle.join();
     }
@@ -254,6 +280,7 @@ fn run_loop(
 ) -> io::Result<()> {
     let mut worker: Option<Worker> = None;
     let mut image_worker: Option<ImageWorker> = None;
+    let mut plan_worker: Option<PlanWorker> = None;
     let mut dirty = true;
     let mut last_theme_poll = Instant::now();
     let mut theme_stamp = theme::source_stamp();
@@ -270,8 +297,8 @@ fn run_loop(
                     .as_ref()
                     .and_then(|active| match active.receiver.try_recv() {
                         Ok((request, result)) => {
-                        Some(ImageOutcome::Value(request, Box::new(result)))
-                    }
+                            Some(ImageOutcome::Value(request, Box::new(result)))
+                        }
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             Some(ImageOutcome::Disconnected)
@@ -290,6 +317,36 @@ fn run_loop(
                             app.apply_image_result(
                                 request,
                                 Err("image verification worker terminated".into()),
+                            );
+                        }
+                    }
+                }
+                dirty = true;
+            }
+            if let Some(request) = app.take_plan_request() {
+                drop(plan_worker.take());
+                plan_worker = Some(spawn_plan_worker(request));
+                dirty = true;
+            }
+            let plan_outcome =
+                plan_worker
+                    .as_ref()
+                    .and_then(|active| match active.receiver.try_recv() {
+                        Ok((request, result)) => Some(Ok((request, result))),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                    });
+            if let Some(outcome) = plan_outcome {
+                if let Some(finished) = plan_worker.take() {
+                    finish_plan_worker(finished);
+                }
+                match outcome {
+                    Ok((request, result)) => app.apply_plan_result(request, result),
+                    Err(()) => {
+                        if let Some(request) = app.pending_plan_request() {
+                            app.apply_plan_result(
+                                request,
+                                Err("overlay planning worker terminated".into()),
                             );
                         }
                     }
@@ -439,12 +496,16 @@ fn run_loop(
                 flush?;
                 dirty = false;
             }
-            let timeout =
-                if worker.is_some() || image_worker.is_some() || app.image_verification_pending() {
-                    Duration::from_millis(30)
-                } else {
-                    Duration::from_millis(250)
-                };
+            let timeout = if worker.is_some()
+                || image_worker.is_some()
+                || plan_worker.is_some()
+                || app.image_verification_pending()
+                || app.plan_recalculation_pending()
+            {
+                Duration::from_millis(30)
+            } else {
+                Duration::from_millis(250)
+            };
             match event::poll(timeout) {
                 Ok(true) => match event::read() {
                     Ok(Event::Resize(_, _)) => dirty = true,
@@ -483,5 +544,6 @@ fn run_loop(
         }
     }
     let _ = image_worker.take();
+    let _ = plan_worker.take();
     result
 }

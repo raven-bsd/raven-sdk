@@ -12,7 +12,7 @@ use raven_flash_core::{
     DeployRequest, DeployResult, Device, PipelineProgress, Stage, confirm_destination,
 };
 use raven_image::{ImageInfo, OpenedImage, open_image};
-use raven_overlay::{Plan, plan_image};
+use raven_overlay::Plan;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,6 +133,17 @@ pub struct ImageRequest {
     pub path: PathBuf,
     /// Expected digest for reopening the last saved copy as-is.
     pub expected_saved_digest: Option<String>,
+}
+
+/// One asynchronous overlay plan request.
+#[derive(Clone, Debug)]
+pub struct PlanRequest {
+    /// Draft generation.
+    pub generation: u64,
+    /// Verified base image snapshot.
+    pub base: OpenedImage,
+    /// Ordered overlays captured for this planning pass.
+    pub overlays: Vec<PathBuf>,
 }
 
 /// One browser row.
@@ -323,6 +334,12 @@ pub struct App {
     image_request: Option<ImageRequest>,
     /// Currently outstanding image verification.
     image_loading: Option<ImageRequest>,
+    /// Monotonic draft/plan generation.
+    draft_generation: u64,
+    /// Queued plan request for the terminal worker.
+    plan_request: Option<PlanRequest>,
+    /// Currently outstanding plan computation.
+    plan_loading: Option<PlanRequest>,
     /// Staged Customise edits.
     pub draft: Draft,
     /// Per-user browser history and recent images.
@@ -371,11 +388,54 @@ pub struct App {
 
 fn default_output_for(image: &Path) -> Option<PathBuf> {
     let stem = image.file_stem()?.to_str()?;
-    let name = format!("{stem}-custom.img");
-    Some(match image.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
-    })
+    let base = if let Some(base) = stem.strip_suffix("-custom") {
+        base
+    } else if let Some((base, suffix)) = stem.rsplit_once("-custom-")
+        && !suffix.is_empty()
+        && suffix.chars().all(|ch| ch.is_ascii_digit())
+    {
+        base
+    } else {
+        stem
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let parent = image
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    for suffix in 1u32.. {
+        let name = if suffix == 1 {
+            format!("{base}-custom.img")
+        } else {
+            format!("{base}-custom-{suffix}.img")
+        };
+        let candidate = match parent {
+            Some(parent) => parent.join(&name),
+            None => PathBuf::from(&name),
+        };
+        if output_available(image, &candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn output_available(source: &Path, candidate: &Path) -> bool {
+    if candidate == source {
+        return false;
+    }
+    let checksum = candidate.with_file_name(format!(
+        "{}.sha256",
+        candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    ));
+    let manifest = candidate.with_extension("manifest.json");
+    [candidate, checksum.as_path(), manifest.as_path()]
+        .into_iter()
+        .all(|path| fs::symlink_metadata(path).is_err())
 }
 
 fn is_regular_or_symlink_file(path: &Path) -> bool {
@@ -394,6 +454,9 @@ impl App {
             image_generation: 0,
             image_request: None,
             image_loading: None,
+            draft_generation: 0,
+            plan_request: None,
+            plan_loading: None,
             draft: Draft::default(),
             history: HistoryStore::from_default(),
             devices: Vec::new(),
@@ -791,8 +854,11 @@ impl App {
     }
 
     fn recompute_plan(&mut self) {
+        self.draft_generation = self.draft_generation.wrapping_add(1);
         self.draft.plan = None;
         self.draft.plan_error = None;
+        self.plan_request = None;
+        self.plan_loading = None;
         if self.draft.overlays.is_empty() {
             return;
         }
@@ -800,10 +866,48 @@ impl App {
             self.draft.plan_error = Some("select a base image first".into());
             return;
         };
-        match plan_image(base, &self.draft.overlays) {
-            Ok(plan) => self.draft.plan = Some(plan),
-            Err(error) => self.draft.plan_error = Some(error.to_string()),
+        let request = PlanRequest {
+            generation: self.draft_generation,
+            base: base.clone(),
+            overlays: self.draft.overlays.clone(),
+        };
+        self.plan_request = Some(request.clone());
+        self.plan_loading = Some(request);
+    }
+
+    /// Take the next plan request for the terminal worker.
+    pub fn take_plan_request(&mut self) -> Option<PlanRequest> {
+        self.plan_request.take()
+    }
+
+    /// Current in-flight plan request, if any.
+    pub fn pending_plan_request(&self) -> Option<PlanRequest> {
+        self.plan_loading.clone()
+    }
+
+    /// Whether overlay plan recalculation is still outstanding.
+    pub fn plan_recalculation_pending(&self) -> bool {
+        self.plan_loading.is_some()
+    }
+
+    /// Apply a plan result only when it matches the live draft request.
+    pub fn apply_plan_result(&mut self, request: PlanRequest, result: Result<Plan, String>) {
+        let matches = self.plan_loading.as_ref().is_some_and(|current| {
+            current.generation == request.generation
+                && current.base.info.path == request.base.info.path
+                && current.base.info.sha256 == request.base.info.sha256
+                && current.overlays == request.overlays
+        });
+        if !matches {
+            return;
         }
+        self.plan_loading = None;
+        self.plan_request = None;
+        match result {
+            Ok(plan) => self.draft.plan = Some(plan),
+            Err(error) => self.draft.plan_error = Some(error),
+        }
+        self.normalize_focus();
     }
 
     /// Open the filesystem browser for an image or overlay directory.
@@ -1081,11 +1185,13 @@ impl App {
     pub fn actions(&self) -> Vec<ActionItem> {
         let image = self.loaded_image.is_some();
         let overlays = !self.draft.overlays.is_empty();
-        let plan_ready = self
-            .draft
-            .plan
-            .as_ref()
-            .is_some_and(|plan| !plan.has_blocking_issues() && plan.space.sufficient);
+        let planning = self.plan_recalculation_pending();
+        let plan_ready = !planning
+            && self
+                .draft
+                .plan
+                .as_ref()
+                .is_some_and(|plan| !plan.has_blocking_issues() && plan.space.sufficient);
         let selected_device = self.selected_device.as_ref().and_then(|selected| {
             let mut matches = self
                 .devices
@@ -1120,6 +1226,8 @@ impl App {
         };
         let save_reason = if verifying {
             "image verification in progress".to_owned()
+        } else if planning {
+            "overlay plan recalculation in progress".to_owned()
         } else if !image {
             "select a base image first".to_owned()
         } else if !overlays {
@@ -1135,7 +1243,9 @@ impl App {
             !verifying && image && overlays && plan_ready && self.draft.output.is_some();
         let flash_enabled =
             !verifying && image && selected_device.is_some() && device_fits && base_deployable;
-        let preview_reason = if !image {
+        let preview_reason = if planning {
+            "overlay plan recalculation in progress".into()
+        } else if !image {
             "select a base image first".into()
         } else if !overlays {
             "add an overlay directory first".into()
@@ -1502,26 +1612,99 @@ impl App {
         self.result_scroll = 0;
         match result {
             Ok(result) => {
-                let mut lines = Vec::new();
-                if request.output.is_some() {
+                let published = if request.output.is_some() && !result.flashed {
                     let path = std::path::absolute(&result.image_path)
                         .unwrap_or(result.image_path.clone());
-                    lines.push(format!(
-                        "Saved: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    lines.push(format!("Location: {}", path.display()));
-                    self.saved_copy = Some((path, result.image_sha256.clone()));
+                    let verification = raven_image::open_image(&path)
+                        .map_err(|error| format!("{error:#}"))
+                        .and_then(|opened| {
+                            if opened.info.sha256 != result.image_sha256 {
+                                return Err("published digest does not match composed image".into());
+                            }
+                            if opened.info.size != result.image_size {
+                                return Err("published size does not match composed image".into());
+                            }
+                            if !(opened.info.verification.developer_modified
+                                && opened.info.verification.deployable())
+                            {
+                                return Err(opened
+                                    .info
+                                    .verification
+                                    .deployment_blocker()
+                                    .unwrap_or_else(|| {
+                                        "published sidecars are incomplete or inconsistent".into()
+                                    }));
+                            }
+                            Ok(opened)
+                        });
+                    Some((path, verification))
+                } else {
+                    None
+                };
+                let mut lines = Vec::new();
+                if let Some((path, verification)) = published {
+                    match verification {
+                        Ok(opened) => {
+                            self.saved_copy = Some((path.clone(), result.image_sha256.clone()));
+                            self.history.remember_image(&path);
+                            if let Some(parent) = path.parent() {
+                                self.history.set_directory(DirectorySlot::Image, parent);
+                            }
+                            self.loaded_image = Some(opened);
+                            self.image_error = None;
+                            let applied = self.draft.overlays == request.overlays
+                                && self.draft.output == request.output;
+                            if applied {
+                                self.draft = Draft::default();
+                                self.draft_generation = self.draft_generation.wrapping_add(1);
+                                self.plan_request = None;
+                                self.plan_loading = None;
+                            } else {
+                                self.recompute_plan();
+                            }
+                            self.tab = Tab::Flash;
+                            let ready = self
+                                .actions()
+                                .iter()
+                                .any(|action| action.id == ActionId::Flash && action.enabled);
+                            if ready {
+                                self.set_focus(ControlId::Flash);
+                            } else {
+                                self.set_focus(ControlId::DeviceList);
+                            }
+                            lines.push(format!(
+                                "Saved: {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            lines.push(format!("Location: {}", path.display()));
+                            lines.push(
+                                "No card was written. The verified copy is selected on the Flash tab."
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            lines.push(format!("Published image verification failed: {error}"));
+                            lines.push(String::new());
+                            lines.push("No incomplete output is published as successful.".into());
+                            self.last_result = Some(lines.join("\n"));
+                            self.modal = Some(Modal::Result {
+                                success: false,
+                                title: "Image save verification failed".into(),
+                                lines,
+                            });
+                            if let Some(progress) = self.progress.as_mut() {
+                                progress.cancel_requested = false;
+                            }
+                            return;
+                        }
+                    }
                 } else if request.overlays.is_empty() {
                     lines.push(format!("Image: {}", result.image_path.display()));
                 } else {
                     lines.push("Temporary image only. No copy was saved.".into());
                 }
-                if !result.flashed {
+                if !result.flashed && request.output.is_none() {
                     lines.push("No card was written. Overlays are included in the copy.".into());
-                    lines.push(
-                        "Enter: use saved image and select a card. Esc: keep editing.".into(),
-                    );
                 }
                 lines.push(format!("SHA-256: {}", result.image_sha256));
                 lines.push(format!(
@@ -1882,12 +2065,6 @@ impl App {
                 title,
                 lines,
             }) => match key.code {
-                KeyCode::Enter
-                    if success && self.progress.as_ref().is_some_and(|p| !p.request.flash) =>
-                {
-                    self.dismiss_result();
-                    self.use_saved_copy();
-                }
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => self.dismiss_result(),
                 _ => {
                     match key.code {
