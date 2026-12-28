@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::*;
-use crate::tui::app::{ActionId, BrowserPurpose, MainFocus};
+use crate::tui::app::{BrowserPurpose, ControlId};
 use crate::tui::theme::DashboardTheme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -102,13 +102,8 @@ fn save_dialog_shows_long_location_and_direct_flash_guidance() {
     let dir = root.join("examples");
     fs::create_dir(&dir).unwrap();
     let saved = dir.join("ravenbsd-rpi4-0.1-release-custom.img");
-    app.output = Some(saved.clone());
-    app.focus = MainFocus::Actions;
-    app.action_index = app
-        .actions()
-        .iter()
-        .position(|a| a.id == ActionId::Save)
-        .unwrap();
+    app.draft.output = Some(saved.clone());
+    app.set_focus(ControlId::Save);
     app.on_key(key(KeyCode::Enter));
     let request = app.take_worker_request().unwrap();
     assert!(!request.flash);
@@ -239,12 +234,7 @@ fn browser_preview_progress_and_modals_render_required_content() {
     assert_eq!(app.screen, Screen::Main);
 
     // Preview screen.
-    app.focus = MainFocus::Actions;
-    app.action_index = app
-        .actions()
-        .iter()
-        .position(|action| action.id == ActionId::Preview)
-        .unwrap();
+    app.set_focus(ControlId::Preview);
     app.on_key(key(KeyCode::Enter));
     let text = render_app(&app, 110, 34);
     assert!(text.contains("Changes"));
@@ -256,14 +246,9 @@ fn browser_preview_progress_and_modals_render_required_content() {
     app.on_key(key(KeyCode::Esc));
 
     // Device confirmation modal.
-    app.focus = MainFocus::Devices;
+    app.set_focus(ControlId::DeviceList);
     app.on_key(key(KeyCode::Enter));
-    app.focus = MainFocus::Actions;
-    app.action_index = app
-        .actions()
-        .iter()
-        .position(|action| action.id == ActionId::Flash)
-        .unwrap();
+    app.set_focus(ControlId::Flash);
     app.on_key(key(KeyCode::Enter));
     let text = render_app(&app, 100, 32);
     assert!(text.contains("Confirm destination"));
@@ -344,12 +329,7 @@ fn error_modal_remains_render_visible_until_dismissed() {
     let (_image_dir, _overlay_dir, app) = app_with_plan(true);
     let mut app = app;
     // Drive into progress without a live worker by using the public state.
-    app.focus = MainFocus::Actions;
-    app.action_index = app
-        .actions()
-        .iter()
-        .position(|action| action.id == ActionId::Save)
-        .unwrap();
+    app.set_focus(ControlId::Save);
     app.on_key(key(KeyCode::Enter));
     app.finish_deploy(Err("simulated flash failure".into()));
     let text = render_app(&app, 100, 30);

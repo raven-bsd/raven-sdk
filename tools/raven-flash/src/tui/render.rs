@@ -22,7 +22,7 @@ use raven_overlay::ChangeKind;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
-    ActionItem, App, BrowserKind, BrowserPurpose, MainFocus, Modal, ProgressState, Screen, YesNo,
+    ActionItem, App, BrowserKind, BrowserPurpose, ControlId, Modal, ProgressState, Screen, YesNo,
 };
 use super::theme::{DashboardTheme, gradient};
 
@@ -112,7 +112,7 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
     let mut lines: Vec<(String, Style)> = Vec::new();
     match info {
         Some(info) => {
-            let path_style = if app.focus == MainFocus::Image {
+            let path_style = if app.focus() == ControlId::BrowseImage {
                 Style::new().fg(theme.fg).bg(theme.selected)
             } else {
                 Style::new().fg(theme.success[1])
@@ -136,7 +136,8 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
                 .architecture
                 .clone()
                 .or_else(|| {
-                    app.plan
+                    app.draft
+                        .plan
                         .as_ref()
                         .and_then(|plan| plan.target_arch.map(|arch| arch.label()))
                 })
@@ -145,7 +146,7 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
             let profile = info.profile.as_deref().unwrap_or("profile unknown");
             if app.direct_custom() {
                 lines.push((
-                    if let Some(device) = app.selected_device.and_then(|i| app.devices.get(i)) {
+                    if let Some(device) = app.selected_device.as_ref() {
                         format!(
                             "Flash as-is  {} selected. Choose Flash to confirm the exact path.",
                             device.path
@@ -195,7 +196,7 @@ fn render_main(buf: &mut Buffer, body: Rect, app: &App) {
             lines.push((format!("Verification {status}"), Style::new().fg(color)));
         }
         None => {
-            if let Some(error) = &app.base_error {
+            if let Some(error) = &app.image_error {
                 lines.push((error.clone(), Style::new().fg(theme.error[1])));
             } else if let Some((path, _)) = &app.saved_copy {
                 let folder = path.parent().unwrap_or(path).display().to_string();
@@ -285,7 +286,7 @@ fn render_compact_main(buf: &mut Buffer, body: Rect, app: &App) {
     let theme = app.theme;
     let mut lines = Vec::new();
     lines.push((
-        match &app.base {
+        match &app.loaded_image {
             Some(opened) => format!(
                 "Image: {}",
                 path_tail(
@@ -302,8 +303,9 @@ fn render_compact_main(buf: &mut Buffer, body: Rect, app: &App) {
     } else {
         format!(
             "Overlays: {}  Output: {}",
-            app.overlays.len(),
-            app.output
+            app.draft.overlays.len(),
+            app.draft
+                .output
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "(flash only)".into())
@@ -314,15 +316,19 @@ fn render_compact_main(buf: &mut Buffer, body: Rect, app: &App) {
         format!(
             "Devices: {}  Plan: {}",
             app.devices.len(),
-            app.plan
+            app.draft
+                .plan
                 .as_ref()
                 .map(|plan| format!("{} paths", plan.changes.len()))
                 .unwrap_or_else(|| "none".into())
         ),
         Style::new().fg(theme.muted),
     ));
-    for (index, action) in app.actions().iter().enumerate() {
-        let selected = app.focus == MainFocus::Actions && index == app.action_index;
+    for action in app.actions().iter() {
+        let selected = action
+            .id
+            .control()
+            .is_some_and(|control| app.focus() == control);
         let style = if selected {
             Style::new().fg(theme.fg).bg(theme.selected)
         } else if action.enabled {
@@ -347,11 +353,15 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
     };
     let detail = format!(
         "{} director{}",
-        app.overlays.len(),
-        if app.overlays.len() == 1 { "y" } else { "ies" }
+        app.draft.overlays.len(),
+        if app.draft.overlays.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        }
     );
     let content = inset(section_rule(buf, overlays_area, app, "Overlays", &detail));
-    if app.overlays.is_empty() {
+    if app.draft.overlays.is_empty() {
         draw_plain_lines(
             buf,
             content,
@@ -370,14 +380,20 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
         let start = if visible == 0 {
             0
         } else {
-            app.selected_overlay
+            app.draft
+                .selected_overlay
                 .saturating_sub(visible.saturating_sub(1))
         };
-        for (y, (index, overlay)) in
-            (content.y..).zip(app.overlays.iter().enumerate().skip(start).take(visible))
-        {
-            let selected = index == app.selected_overlay;
-            let focused = app.focus == MainFocus::Overlays && selected;
+        for (y, (index, overlay)) in (content.y..).zip(
+            app.draft
+                .overlays
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible),
+        ) {
+            let selected = index == app.draft.selected_overlay;
+            let focused = app.focus() == ControlId::OverlayList && selected;
             let style = if focused {
                 Style::new().fg(theme.fg).bg(theme.selected)
             } else if selected {
@@ -401,18 +417,19 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
         ..area
     };
     let content = inset(section_rule(buf, output_area, app, "Output", ""));
-    let style = if app.focus == MainFocus::Output {
+    let style = if app.focus() == ControlId::Output {
         Style::new().fg(theme.fg).bg(theme.selected)
     } else {
         Style::new().fg(theme.fg)
     };
     fill_row(buf, content, content.y, style);
-    let text = if app.base.is_none() {
+    let text = if app.loaded_image.is_none() {
         "No output needed to flash an existing image.".into()
     } else if app.direct_custom() {
         "Direct flash · no new image required".to_owned()
     } else {
         let path = app
+            .draft
             .output
             .as_ref()
             .map(|path| path.display().to_string())
@@ -427,13 +444,13 @@ fn render_left_column(buf: &mut Buffer, area: Rect, app: &App, _actions: &[Actio
 
 fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
-    let detail = match &app.plan {
+    let detail = match &app.draft.plan {
         Some(plan) => format!("{} paths", plan.changes.len()),
         None => "no overlay".into(),
     };
     let content = inset(section_rule(buf, area, app, "Changes", &detail));
     let mut lines: Vec<(String, Style)> = Vec::new();
-    match &app.plan {
+    match &app.draft.plan {
         Some(plan) => {
             lines.push((
                 format!(
@@ -486,7 +503,7 @@ fn render_changes_summary(buf: &mut Buffer, area: Rect, app: &App) {
             ));
         }
         None => {
-            if let Some(error) = &app.plan_error {
+            if let Some(error) = &app.draft.plan_error {
                 lines.push((error.clone(), Style::new().fg(theme.error[1])));
             } else {
                 lines.push((
@@ -534,8 +551,11 @@ fn render_devices(buf: &mut Buffer, area: Rect, app: &App) {
         if y + 2 > bottom {
             break;
         }
-        let highlighted = app.focus == MainFocus::Devices && index == app.device_highlight;
-        let selected = app.selected_device == Some(index);
+        let highlighted = app.focus() == ControlId::DeviceList && index == app.device_highlight;
+        let selected = app
+            .selected_device
+            .as_ref()
+            .is_some_and(|chosen| chosen.path == device.path && chosen.same_snapshot(device));
         let style = if highlighted {
             Style::new().fg(theme.fg).bg(theme.selected)
         } else {
@@ -610,15 +630,15 @@ fn render_actions(buf: &mut Buffer, area: Rect, app: &App) {
     if visible == 0 {
         return;
     }
-    let start = if app.action_index >= visible {
-        app.action_index + 1 - visible
-    } else {
-        0
-    };
-    for (y, (index, action)) in
-        (content.y..).zip(actions.iter().enumerate().skip(start).take(visible))
-    {
-        let selected = app.focus == MainFocus::Actions && index == app.action_index;
+    let focus = app.focus();
+    let focused_index = actions
+        .iter()
+        .position(|action| action.id.control() == Some(focus));
+    let start = focused_index
+        .map(|index| index.saturating_sub(visible.saturating_sub(1)))
+        .unwrap_or(0);
+    for (y, action) in (content.y..).zip(actions.iter().skip(start).take(visible)) {
+        let selected = action.id.control() == Some(focus);
         let style = if selected {
             Style::new().fg(theme.fg).bg(theme.selected)
         } else if action.enabled {
@@ -767,12 +787,13 @@ fn render_browser(buf: &mut Buffer, body: Rect, app: &App) {
 
 fn render_preview(buf: &mut Buffer, body: Rect, app: &App) {
     let theme = app.theme;
-    let Some(plan) = app.plan.as_ref() else {
+    let Some(plan) = app.draft.plan.as_ref() else {
         draw_plain_lines(
             buf,
             inset(body),
             &[(
-                app.plan_error
+                app.draft
+                    .plan_error
                     .clone()
                     .unwrap_or_else(|| "No overlay plan available".into()),
                 Style::new().fg(theme.warning[1]),
@@ -1191,7 +1212,7 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                     .into(),
                 "  Cancellation of composition removes the temporary output.".into(),
             ];
-            if !app.overlays.is_empty() {
+            if !app.draft.overlays.is_empty() {
                 lines.push(String::new());
                 lines.push("Output".into());
                 lines.push(
@@ -1269,13 +1290,10 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
             );
         }
         Modal::ConfirmDevice {
-            device_index,
+            device,
             input,
             error,
         } => {
-            let Some(device) = app.devices.get(*device_index) else {
-                return;
-            };
             let width = 72.min(canvas.width.saturating_sub(4)).max(24);
             let height = 12.min(canvas.height.saturating_sub(2)).max(7);
             let panel = centered_rect(canvas, width, height);
@@ -1722,7 +1740,7 @@ fn render_title(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
     let first = theme.processing[2];
     let context = match app.screen {
-        Screen::Main => match &app.base {
+        Screen::Main => match &app.loaded_image {
             Some(opened) => opened
                 .info
                 .path
@@ -1750,12 +1768,16 @@ fn render_title(buf: &mut Buffer, area: Rect, app: &App) {
             segments.push((format!(" {arch} "), theme.processing[4], theme.fg));
         }
     }
-    if !app.overlays.is_empty() {
+    if !app.draft.overlays.is_empty() {
         segments.push((
             format!(
                 " {} overlay{} ",
-                app.overlays.len(),
-                if app.overlays.len() == 1 { "" } else { "s" }
+                app.draft.overlays.len(),
+                if app.draft.overlays.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             ),
             theme.success[0],
             theme.fg,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::*;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use raven_flash_core::Stage;
 use raven_sdk_e2e::{Fixture, build_image, write_official_sidecars, write_overlay_file};
 use std::fs;
@@ -76,16 +76,9 @@ fn workspace(machine: u16, sidecars: bool) -> Workspace {
     }
 }
 
-fn action_index(app: &App, id: ActionId) -> usize {
-    app.actions()
-        .iter()
-        .position(|action| action.id == id)
-        .expect("action present")
-}
-
 fn activate_action(app: &mut App, id: ActionId) {
-    app.focus = MainFocus::Actions;
-    app.action_index = action_index(app, id);
+    let control = id.control().expect("focusable action");
+    app.set_focus(control);
     press(app, KeyCode::Enter);
 }
 
@@ -135,9 +128,9 @@ fn browser_navigates_opened_directory_and_selects_image() {
     }
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Main);
-    assert!(app.base.is_some());
-    assert!(app.base_error.is_none());
-    assert!(app.overlays.is_empty());
+    assert!(app.loaded_image.is_some());
+    assert!(app.image_error.is_none());
+    assert!(app.draft.overlays.is_empty());
     assert_eq!(
         app.actions()
             .iter()
@@ -176,7 +169,7 @@ fn browser_direct_path_and_errors_do_not_change_selection() {
     type_text(&mut app, &workspace.overlay_one.to_string_lossy());
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Main);
-    assert_eq!(app.overlays, vec![workspace.overlay_one.clone()]);
+    assert_eq!(app.draft.overlays, vec![workspace.overlay_one.clone()]);
 }
 
 #[test]
@@ -184,8 +177,8 @@ fn overlay_add_reorder_remove_and_preview_transitions() {
     let (workspace, mut app) = ready_app(false);
     app.add_overlay(workspace.overlay_two.clone());
     app.recompute_plan();
-    assert_eq!(app.overlays.len(), 2);
-    let plan = app.plan.as_ref().unwrap();
+    assert_eq!(app.draft.overlays.len(), 2);
+    let plan = app.draft.plan.as_ref().unwrap();
     let conflict = plan
         .changes
         .iter()
@@ -196,25 +189,25 @@ fn overlay_add_reorder_remove_and_preview_transitions() {
 
     // Later overlay wins; moving it up reverses precedence deterministically.
     activate_action(&mut app, ActionId::MoveOverlayUp);
-    assert_eq!(app.overlays[0], workspace.overlay_two);
-    assert_eq!(app.selected_overlay, 0);
+    assert_eq!(app.draft.overlays[0], workspace.overlay_two);
+    assert_eq!(app.draft.selected_overlay, 0);
 
     activate_action(&mut app, ActionId::Preview);
     assert_eq!(app.screen, Screen::Preview);
-    let count = app.plan.as_ref().unwrap().changes.len();
+    let count = app.draft.plan.as_ref().unwrap().changes.len();
     press(&mut app, KeyCode::Down);
     assert!(app.preview_selected <= count.saturating_sub(1));
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.screen, Screen::Main);
 
     activate_action(&mut app, ActionId::RemoveOverlay);
-    assert_eq!(app.overlays, vec![workspace.overlay_one.clone()]);
-    assert!(app.plan.is_some());
+    assert_eq!(app.draft.overlays, vec![workspace.overlay_one.clone()]);
+    assert!(app.draft.plan.is_some());
 
     // Removing the final overlay clears the plan.
     activate_action(&mut app, ActionId::RemoveOverlay);
-    assert!(app.overlays.is_empty());
-    assert!(app.plan.is_none());
+    assert!(app.draft.overlays.is_empty());
+    assert!(app.draft.plan.is_none());
     assert!(
         !app.actions()
             .iter()
@@ -233,7 +226,7 @@ fn preview_shows_conflicting_and_invalid_entries_as_blocking() {
     let bad_root = bad.path().join("bad");
     write_overlay_file(&bad_root, "usr", b"file where dir exists\n", 0o644);
     app.add_overlay(bad_root.clone());
-    let plan = app.plan.as_ref().unwrap();
+    let plan = app.draft.plan.as_ref().unwrap();
     assert!(plan.has_blocking_issues());
     assert!(plan.changes.iter().any(
         |change| change.path == "/usr" && change.kind == raven_overlay::ChangeKind::Conflicting
@@ -293,11 +286,9 @@ fn passive_discovery_never_prompts_and_refresh_uses_a_fresh_probe() {
 #[test]
 fn failed_session_cannot_retry_on_repeated_enter() {
     let (_workspace, mut app) = ready_app(true);
-    app.set_devices(
-        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
-        None,
-    );
-    app.selected_device = Some(0);
+    let card = Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[]);
+    app.set_devices(vec![card.clone()], None);
+    app.selected_device = Some(card);
     activate_action(&mut app, ActionId::Flash);
     app.card_session_failed("exclusive access unavailable".into());
     assert!(matches!(
@@ -322,7 +313,7 @@ fn authorized_dialog_still_checks_the_exact_selected_path() {
         vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
         None,
     );
-    app.focus = MainFocus::Devices;
+    app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
     activate_action(&mut app, ActionId::Flash);
     app.confirm_authorized("/dev/sdd".into());
@@ -351,7 +342,7 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
             &["/media/user/CARD"],
         ),
     ];
-    app.set_devices(devices, None);
+    app.set_devices(devices.clone(), None);
     assert_eq!(
         app.selected_device, None,
         "no automatically selected device"
@@ -364,37 +355,31 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
             .enabled
     );
 
-    app.focus = MainFocus::Devices;
+    app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.selected_device, Some(0));
+    assert_eq!(app.selected_device, Some(devices[0].clone()));
     press(&mut app, KeyCode::Down);
     assert_eq!(app.device_highlight, 1);
+    assert_eq!(app.selected_device, Some(devices[0].clone()));
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.selected_device, Some(1));
+    assert_eq!(app.selected_device, Some(devices[1].clone()));
 
     // A refresh clears the prior selection (identity/topology may have changed).
-    app.set_devices(
-        vec![
-            Device::synthetic("sdc", "Generic", "MassStorageClass", 16 << 30, &[]),
-            Device::synthetic("sdd", "Generic", "SD Reader", 8 << 30, &[]),
-        ],
-        None,
-    );
+    let refreshed = vec![
+        Device::synthetic("sdc", "Generic", "MassStorageClass", 16 << 30, &[]),
+        Device::synthetic("sdd", "Generic", "SD Reader", 8 << 30, &[]),
+    ];
+    app.set_devices(refreshed.clone(), None);
     assert_eq!(app.selected_device, None);
-    app.focus = MainFocus::Devices;
+    app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.selected_device, Some(0));
+    assert_eq!(app.selected_device, Some(refreshed[0].clone()));
 
     activate_action(&mut app, ActionId::Flash);
-    let Some(Modal::ConfirmDevice {
-        device_index,
-        input,
-        ..
-    }) = app.modal.clone()
-    else {
+    let Some(Modal::ConfirmDevice { device, input, .. }) = app.modal.clone() else {
         panic!("expected confirmation modal");
     };
-    assert_eq!(device_index, 0);
+    assert_eq!(device.path, "/dev/sdc");
     assert!(input.is_empty());
     assert!(app.pending_worker.is_none());
 
@@ -411,14 +396,14 @@ fn device_selection_is_explicit_and_confirmation_requires_exact_path() {
     press(&mut app, KeyCode::Esc);
     assert!(app.modal.is_none());
     assert!(app.pending_worker.is_none());
-    assert_eq!(app.selected_device, Some(0));
+    assert_eq!(app.selected_device, Some(refreshed[0].clone()));
 
     // Empty Enter also cancels.
     activate_action(&mut app, ActionId::Flash);
     press(&mut app, KeyCode::Enter);
     assert!(app.modal.is_none());
     assert!(app.pending_worker.is_none());
-    assert_eq!(app.selected_device, Some(0));
+    assert_eq!(app.selected_device, Some(refreshed[0].clone()));
 
     // Exact path starts the deployment with the confirmed card only.
     activate_action(&mut app, ActionId::Flash);
@@ -446,7 +431,7 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     let mut restarted = base_app();
     restarted.saved_copy = latest_copy(saved.parent().unwrap());
     assert_eq!(restarted.actions()[0].id, ActionId::OpenSaved);
-    press(&mut restarted, KeyCode::Enter);
+    activate_action(&mut restarted, ActionId::OpenSaved);
     assert!(restarted.direct_custom());
     assert_eq!(restarted.image_info().unwrap().path, saved);
     assert!(restarted.selected_device.is_none());
@@ -458,13 +443,14 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
     assert!(!lines.contains("Remove the card"));
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.image_info().unwrap().path, original);
-    assert_eq!(app.overlays.len(), 1);
+    assert_eq!(app.draft.overlays.len(), 1);
     press(&mut app, KeyCode::Char('s'));
     assert_eq!(app.image_info().unwrap().path, saved);
     assert!(app.direct_custom());
-    assert_eq!(app.focus, MainFocus::Devices);
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::DeviceList);
     assert_eq!(app.selected_device, None);
-    assert!(app.overlays.is_empty() && app.plan.is_none());
+    assert!(app.draft.overlays.is_empty() && app.draft.plan.is_none());
     assert!(app.take_worker_request().is_none());
     assert_eq!(
         app.take_discovery_request(),
@@ -484,10 +470,10 @@ fn saved_copy_can_be_opened_without_reapplying_the_overlay_or_selecting_a_card()
         vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
         None,
     );
-    app.focus = MainFocus::Devices;
+    app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.focus, MainFocus::Actions);
-    assert_eq!(app.actions()[app.action_index].id, ActionId::Flash);
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::Flash);
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
     assert!(app.take_worker_request().is_none());
@@ -590,18 +576,18 @@ fn retain_only_the_same_explicit_destination_across_image_selection() {
     let other = Device::synthetic("sdd", "Generic", "Reader", 16 << 30, &[]);
     app.set_devices(vec![card.clone()], None);
     assert!(app.selected_device.is_none());
-    app.focus = MainFocus::Devices;
+    app.set_focus(ControlId::DeviceList);
     press(&mut app, KeyCode::Enter);
     app.select_image(fixture.fixture.image.clone());
     app.set_devices(vec![other, card.clone()], None);
-    assert_eq!(app.selected_device, Some(1));
+    assert_eq!(app.selected_device, Some(card.clone()));
     assert_eq!(app.device_highlight, 1);
     let mut replacement = card.clone();
     replacement.disk_seq += 1;
     app.set_devices(vec![replacement], None);
     assert!(app.selected_device.is_none());
     app.set_devices(vec![card.clone()], None);
-    app.selected_device = Some(0);
+    app.selected_device = Some(card.clone());
     app.set_devices(vec![card.clone(), card], None);
     assert!(app.selected_device.is_none());
 }
@@ -612,7 +598,7 @@ fn changed_copy_does_not_discard_the_editing_session() {
     let original = app.image_info().unwrap().path.clone();
     app.saved_copy = Some((original.clone(), "changed".into()));
     press(&mut app, KeyCode::Char('s'));
-    assert_eq!(app.overlays.len(), 1);
+    assert_eq!(app.draft.overlays.len(), 1);
     assert_eq!(app.image_info().unwrap().path, original);
     assert!(app.notice.unwrap().contains("Cannot use saved copy"));
 }
@@ -626,7 +612,7 @@ fn progress_tracks_stages_cancellation_and_persistent_results() {
         .parent()
         .unwrap()
         .join("progress.img");
-    app.output = Some(output.clone());
+    app.draft.output = Some(output.clone());
     activate_action(&mut app, ActionId::Save);
     assert_eq!(app.screen, Screen::Progress);
     let request = app.take_worker_request().expect("worker request");
@@ -717,22 +703,22 @@ fn selection_errors_are_visible_and_cleared_by_valid_selection() {
     let workspace = workspace(183, false);
     let mut app = base_app();
     app.select_image(PathBuf::from("/no/such/image.img"));
-    assert!(app.base.is_none());
+    assert!(app.loaded_image.is_none());
     assert!(
-        app.base_error
+        app.image_error
             .as_deref()
             .unwrap()
             .contains("/no/such/image.img")
     );
     app.select_image(workspace.fixture.image.clone());
-    assert!(app.base.is_some());
-    assert!(app.base_error.is_none());
+    assert!(app.loaded_image.is_some());
+    assert!(app.image_error.is_none());
     // Overlay paths that are files or symlinks are refused with a visible notice.
     let file = tempfile::tempdir().unwrap();
     let path = file.path().join("not-a-dir");
     fs::write(&path, b"x").unwrap();
     app.add_overlay(path);
-    assert!(app.overlays.is_empty());
+    assert!(app.draft.overlays.is_empty());
     assert!(app.notice.as_deref().unwrap().contains("not a directory"));
 }
 
@@ -776,11 +762,11 @@ fn output_location_can_be_edited_or_cleared() {
             .to_string_lossy(),
     );
     press(&mut app, KeyCode::Enter);
-    assert!(app.output.as_ref().unwrap().ends_with("edited.img"));
+    assert!(app.draft.output.as_ref().unwrap().ends_with("edited.img"));
     activate_action(&mut app, ActionId::EditOutput);
     press_ctrl(&mut app, KeyCode::Char('u'));
     press(&mut app, KeyCode::Enter);
-    assert!(app.output.is_none());
+    assert!(app.draft.output.is_none());
     assert!(
         !app.actions()
             .iter()
@@ -788,4 +774,147 @@ fn output_location_can_be_edited_or_cleared() {
             .unwrap()
             .enabled
     );
+}
+
+#[test]
+fn tabs_keep_independent_focus_and_start_on_browse() {
+    let mut app = base_app();
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::BrowseImage);
+
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus(), ControlId::DeviceList);
+
+    app.set_focus(ControlId::Flash);
+    assert_eq!(app.tab, Tab::Flash);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.tab, Tab::Customise);
+    assert_eq!(app.focus(), ControlId::BrowseImage);
+
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus(), ControlId::OverlayList);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.tab, Tab::Flash);
+    assert_eq!(app.focus(), ControlId::Flash);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.tab, Tab::Customise);
+    assert_eq!(app.focus(), ControlId::OverlayList);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.focus(), ControlId::BrowseImage);
+
+    // A modal editor owns Left/Right and Tab until it closes.
+    app.set_focus(ControlId::Output);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::InputText { .. })));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Customise);
+    assert_eq!(app.focus(), ControlId::Output);
+    assert!(matches!(app.modal, Some(Modal::InputText { .. })));
+}
+
+#[test]
+fn popup_closing_keys_do_not_leak_into_underlying_controls() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    app.set_focus(ControlId::Flash);
+    let _ = app.take_worker_request();
+    let _ = app.take_discovery_request();
+
+    press(&mut app, KeyCode::F(1));
+    assert!(matches!(app.modal, Some(Modal::Help { .. })));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    assert_eq!(app.screen, Screen::Main);
+    assert!(app.progress.is_none());
+    assert!(app.take_worker_request().is_none());
+
+    press(&mut app, KeyCode::F(1));
+    assert!(matches!(app.modal, Some(Modal::Help { .. })));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert_eq!(app.screen, Screen::Main);
+    assert!(app.take_worker_request().is_none());
+
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert!(!app.should_quit);
+    assert!(app.take_worker_request().is_none());
+}
+
+#[test]
+fn repeat_and_release_never_authorize_a_card_write() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    app.set_devices(
+        vec![Device::synthetic("sdc", "Generic", "Reader", 16 << 30, &[])],
+        None,
+    );
+    app.set_focus(ControlId::DeviceList);
+    press(&mut app, KeyCode::Enter);
+    app.set_focus(ControlId::Flash);
+
+    let mut repeat = key(KeyCode::Enter);
+    repeat.kind = KeyEventKind::Repeat;
+    app.on_key(repeat);
+    assert!(app.modal.is_none());
+    assert!(app.take_worker_request().is_none());
+    let mut release = key(KeyCode::Enter);
+    release.kind = KeyEventKind::Release;
+    app.on_key(release);
+    assert!(app.modal.is_none());
+    assert!(app.take_worker_request().is_none());
+
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    type_text(&mut app, "/dev/sdc");
+    let mut repeat = key(KeyCode::Enter);
+    repeat.kind = KeyEventKind::Repeat;
+    app.on_key(repeat);
+    let mut release = key(KeyCode::Enter);
+    release.kind = KeyEventKind::Release;
+    app.on_key(release);
+    assert!(matches!(app.modal, Some(Modal::ConfirmDevice { .. })));
+    assert!(app.take_worker_request().is_none());
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn draft_edits_are_separate_from_loaded_image_and_deployment() {
+    let workspace = workspace(183, true);
+    let mut app = base_app();
+    app.select_image(workspace.fixture.image.clone());
+    let image = app.image_info().unwrap().clone();
+    let _ = app.take_discovery_request();
+
+    app.add_overlay(workspace.overlay_one.clone());
+    app.add_overlay(workspace.overlay_two.clone());
+    app.move_overlay(1, true);
+    app.remove_overlay(1);
+    app.draft.output = Some(workspace.fixture.image.with_file_name("draft-only.img"));
+    app.recompute_plan();
+
+    assert_eq!(app.image_info().unwrap().path, image.path);
+    assert_eq!(app.image_info().unwrap().sha256, image.sha256);
+    assert_eq!(app.image_info().unwrap().size, image.size);
+    assert_eq!(app.draft.overlays.len(), 1);
+    assert_eq!(
+        app.draft.output.as_ref().unwrap().file_name().unwrap(),
+        "draft-only.img"
+    );
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.tab, Tab::Flash);
+    assert!(app.progress.is_none());
+    assert!(app.pending_worker.is_none());
+    assert!(app.take_worker_request().is_none());
+    assert!(app.take_discovery_request().is_none());
 }

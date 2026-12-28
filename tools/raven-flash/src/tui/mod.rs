@@ -232,8 +232,8 @@ fn run_loop(
                 if prepare {
                     let selected = app
                         .selected_device
-                        .and_then(|i| app.devices.get(i))
-                        .map(|d| (d.name.as_str(), d.disk_seq));
+                        .as_ref()
+                        .map(|device| (device.name.as_str(), device.disk_seq));
                     app.notice = Some(
                         match prepare_refresh(minimum, selected, |path, key| {
                             authorize(terminal, modes, path, key, false)
@@ -286,13 +286,14 @@ fn run_loop(
                 dirty = true;
             }
             let mut session = None;
-            if let Some(Modal::ConfirmDevice { device_index, .. }) = &app.modal
-                && let Some(identity) = app
-                    .devices
-                    .get(*device_index)
-                    .and_then(|d| d.authorized_identity())
+            if let Some(Modal::ConfirmDevice { device, .. }) = &app.modal
+                && let Some(identity) = app.devices.iter().find_map(|current| {
+                    (current.path == device.path && device.same_snapshot(current))
+                        .then(|| current.authorized_identity().map(str::to_owned))
+                        .flatten()
+                })
             {
-                let result = modes.handoff(terminal, || Session::start(identity))?;
+                let result = modes.handoff(terminal, || Session::start(&identity))?;
                 match result {
                     Ok(Some((authorized, typed))) => {
                         app.confirm_authorized(typed);

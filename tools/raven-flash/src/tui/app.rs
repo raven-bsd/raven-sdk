@@ -7,7 +7,7 @@
 //! testable without a real terminal. Destructive decisions are delegated to
 //! `raven-flash-core`; this module only collects explicit user intent.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use raven_flash_core::{
     DeployRequest, DeployResult, Device, PipelineProgress, Stage, confirm_destination,
 };
@@ -33,41 +33,72 @@ pub enum Screen {
     Progress,
 }
 
-/// Focused main-screen section.
+/// Persistent top-level tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MainFocus {
-    /// Base image row.
-    Image,
-    /// Overlay list.
-    Overlays,
-    /// Output image path.
-    Output,
-    /// Eligible destination cards.
-    Devices,
-    /// Available actions.
-    Actions,
+pub enum Tab {
+    /// Flash an existing verified image.
+    Flash,
+    /// Edit an ordered overlay draft and save a copy.
+    Customise,
 }
 
-impl MainFocus {
+impl Tab {
     fn next(self) -> Self {
         match self {
-            Self::Image => Self::Overlays,
-            Self::Overlays => Self::Output,
-            Self::Output => Self::Devices,
-            Self::Devices => Self::Actions,
-            Self::Actions => Self::Image,
+            Self::Flash => Self::Customise,
+            Self::Customise => Self::Flash,
         }
     }
 
     fn previous(self) -> Self {
-        match self {
-            Self::Image => Self::Actions,
-            Self::Overlays => Self::Image,
-            Self::Output => Self::Overlays,
-            Self::Devices => Self::Output,
-            Self::Actions => Self::Devices,
-        }
+        self.next()
     }
+}
+
+/// Focusable control, identified by meaning rather than list offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlId {
+    /// Reopen the newest verified local customised copy.
+    OpenSaved,
+    /// Image browser entry point.
+    BrowseImage,
+    /// Highlighted eligible destination list.
+    DeviceList,
+    /// Legacy explicit refresh and unmount control.
+    RefreshDevices,
+    /// Flash the explicitly selected destination.
+    Flash,
+    /// Ordered overlay directory list.
+    OverlayList,
+    /// Append an overlay directory.
+    AddOverlay,
+    /// Remove the highlighted overlay from the draft.
+    RemoveOverlay,
+    /// Raise the highlighted overlay priority.
+    MoveOverlayUp,
+    /// Lower the highlighted overlay priority.
+    MoveOverlayDown,
+    /// Open the filesystem change preview.
+    Preview,
+    /// Edit the output image location.
+    Output,
+    /// Compose and save the draft.
+    Save,
+}
+
+/// Edits staged in the Customise tab, separate from the loaded image.
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    /// Ordered overlay directories.
+    pub overlays: Vec<PathBuf>,
+    /// Selected overlay index.
+    pub selected_overlay: usize,
+    /// Output image path (None means flash-only temporary composition).
+    pub output: Option<PathBuf>,
+    /// Latest overlay plan.
+    pub plan: Option<Plan>,
+    /// Last plan error.
+    pub plan_error: Option<String>,
 }
 
 /// Browser selection purpose.
@@ -151,6 +182,26 @@ pub enum ActionId {
     Quit,
 }
 
+impl ActionId {
+    /// Focusable control that exposes this legacy action.
+    pub fn control(self) -> Option<ControlId> {
+        Some(match self {
+            Self::OpenSaved => ControlId::OpenSaved,
+            Self::ChooseImage => ControlId::BrowseImage,
+            Self::AddOverlay => ControlId::AddOverlay,
+            Self::RemoveOverlay => ControlId::RemoveOverlay,
+            Self::MoveOverlayUp => ControlId::MoveOverlayUp,
+            Self::MoveOverlayDown => ControlId::MoveOverlayDown,
+            Self::Preview => ControlId::Preview,
+            Self::EditOutput => ControlId::Output,
+            Self::RefreshDevices => ControlId::RefreshDevices,
+            Self::Save => ControlId::Save,
+            Self::Flash => ControlId::Flash,
+            Self::Quit => return None,
+        })
+    }
+}
+
 /// One actionable main-screen entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionItem {
@@ -196,10 +247,10 @@ pub enum Modal {
         /// Current input buffer.
         value: String,
     },
-    /// Exact device-path confirmation.
+    /// Exact device-path confirmation bound to the selected snapshot.
     ConfirmDevice {
-        /// Device index in the eligible list.
-        device_index: usize,
+        /// Explicitly selected device snapshot.
+        device: Box<Device>,
         /// Typed input.
         input: String,
         /// Inline validation error.
@@ -247,32 +298,26 @@ pub struct App {
     pub ascii: bool,
     /// Active palette.
     pub theme: DashboardTheme,
-    /// Loaded base image.
-    pub base: Option<OpenedImage>,
-    /// Last base image error (persistent until next selection).
-    pub base_error: Option<String>,
-    /// Ordered overlay directories.
-    pub overlays: Vec<PathBuf>,
-    /// Selected overlay index.
-    pub selected_overlay: usize,
-    /// Output image path (None means flash-only temporary composition).
-    pub output: Option<PathBuf>,
-    /// Latest overlay plan.
-    pub plan: Option<Plan>,
-    /// Last plan error.
-    pub plan_error: Option<String>,
+    /// Loaded verified image, independent from staged edits.
+    pub loaded_image: Option<OpenedImage>,
+    /// Last image loading error (persistent until next selection).
+    pub image_error: Option<String>,
+    /// Staged Customise edits.
+    pub draft: Draft,
     /// Eligible devices from the last discovery.
     pub devices: Vec<Device>,
-    /// Highlighted device index (not destructive).
+    /// Highlighted device row (not destructive).
     pub device_highlight: usize,
-    /// Explicitly selected device index (set by Enter on a card).
-    pub selected_device: Option<usize>,
+    /// Explicitly selected device snapshot, independent from the highlight.
+    pub selected_device: Option<Device>,
     /// Device discovery note/error.
     pub devices_note: Option<String>,
-    /// Main focus section.
-    pub focus: MainFocus,
-    /// Highlighted action index.
-    pub action_index: usize,
+    /// Active top-level tab.
+    pub tab: Tab,
+    /// Remembered focus on the Flash tab.
+    flash_focus: ControlId,
+    /// Remembered focus on the Customise tab.
+    customise_focus: ControlId,
     /// Transient notice line.
     pub notice: Option<String>,
     /// Active browser.
@@ -321,19 +366,16 @@ impl App {
             screen: Screen::Main,
             ascii,
             theme,
-            base: None,
-            base_error: None,
-            overlays: Vec::new(),
-            selected_overlay: 0,
-            output: None,
-            plan: None,
-            plan_error: None,
+            loaded_image: None,
+            image_error: None,
+            draft: Draft::default(),
             devices: Vec::new(),
             device_highlight: 0,
             selected_device: None,
             devices_note: None,
-            focus: MainFocus::Actions,
-            action_index: 0,
+            tab: Tab::Flash,
+            flash_focus: ControlId::BrowseImage,
+            customise_focus: ControlId::BrowseImage,
             notice: None,
             browser: None,
             preview_selected: 0,
@@ -368,14 +410,115 @@ impl App {
         for overlay in overlays {
             app.add_overlay(overlay);
         }
-        app.focus = MainFocus::Actions;
-        app.action_index = 0;
         app
     }
 
     /// Base image info when loaded.
     pub fn image_info(&self) -> Option<&ImageInfo> {
-        self.base.as_ref().map(|opened| &opened.info)
+        self.loaded_image.as_ref().map(|opened| &opened.info)
+    }
+
+    /// Currently focused control on the active tab.
+    pub fn focus(&self) -> ControlId {
+        match self.tab {
+            Tab::Flash => self.flash_focus,
+            Tab::Customise => self.customise_focus,
+        }
+    }
+
+    /// Visible controls for a tab in keyboard traversal order.
+    pub fn visible_controls(&self, tab: Tab) -> Vec<ControlId> {
+        match tab {
+            Tab::Flash => {
+                let mut controls = Vec::new();
+                if self.loaded_image.is_none()
+                    && self.draft.overlays.is_empty()
+                    && self.saved_copy.is_some()
+                {
+                    controls.push(ControlId::OpenSaved);
+                }
+                controls.extend([
+                    ControlId::BrowseImage,
+                    ControlId::DeviceList,
+                    ControlId::RefreshDevices,
+                    ControlId::Flash,
+                ]);
+                controls
+            }
+            Tab::Customise => vec![
+                ControlId::BrowseImage,
+                ControlId::OverlayList,
+                ControlId::AddOverlay,
+                ControlId::RemoveOverlay,
+                ControlId::MoveOverlayUp,
+                ControlId::MoveOverlayDown,
+                ControlId::Preview,
+                ControlId::Output,
+                ControlId::Save,
+            ],
+        }
+    }
+
+    fn assign_focus(&mut self, tab: Tab, control: ControlId) {
+        match tab {
+            Tab::Flash => self.flash_focus = control,
+            Tab::Customise => self.customise_focus = control,
+        }
+    }
+
+    fn normalize_focus(&mut self) {
+        let controls = self.visible_controls(self.tab);
+        if controls.contains(&self.focus()) {
+            return;
+        }
+        let replacement = if controls.contains(&ControlId::BrowseImage) {
+            ControlId::BrowseImage
+        } else {
+            controls.first().copied().unwrap_or(ControlId::BrowseImage)
+        };
+        let tab = self.tab;
+        self.assign_focus(tab, replacement);
+    }
+
+    /// Switch to a tab and restore its own remembered focus.
+    pub fn select_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.normalize_focus();
+    }
+
+    /// Focus a control, switching tabs when necessary.
+    pub fn set_focus(&mut self, control: ControlId) {
+        self.normalize_focus();
+        if self.visible_controls(self.tab).contains(&control) {
+            let tab = self.tab;
+            self.assign_focus(tab, control);
+            return;
+        }
+        let other = self.tab.next();
+        if self.visible_controls(other).contains(&control) {
+            self.tab = other;
+            self.assign_focus(other, control);
+            self.normalize_focus();
+        }
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        self.normalize_focus();
+        let controls = self.visible_controls(self.tab);
+        if controls.is_empty() {
+            return;
+        }
+        let index = controls
+            .iter()
+            .position(|control| *control == self.focus())
+            .unwrap_or(0);
+        let next = if forward {
+            (index + 1) % controls.len()
+        } else {
+            (index + controls.len() - 1) % controls.len()
+        };
+        let tab = self.tab;
+        self.assign_focus(tab, controls[next]);
     }
 
     /// Current browser, if active.
@@ -401,24 +544,24 @@ impl App {
 
     /// Keep a user's selection only if the entire snapshot still matches uniquely.
     pub fn set_devices(&mut self, devices: Vec<Device>, note: Option<String>) {
-        let retained = self
-            .selected_device
-            .and_then(|i| self.devices.get(i))
-            .and_then(|old| {
-                let mut matches = devices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| d.path == old.path);
-                let (index, current) = matches.next()?;
-                (matches.next().is_none() && old.same_snapshot(current)).then_some(index)
-            });
+        let retained = self.selected_device.as_ref().and_then(|old| {
+            let mut matches = devices
+                .iter()
+                .filter(|current| current.path == old.path && old.same_snapshot(current));
+            let current = matches.next()?;
+            matches.next().is_none().then(|| current.clone())
+        });
         self.devices = devices;
+        let retained_index = retained.as_ref().and_then(|selected| {
+            let mut matches = self.devices.iter().enumerate().filter(|(_, current)| {
+                current.path == selected.path && selected.same_snapshot(current)
+            });
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        });
         self.selected_device = retained;
-        self.device_highlight = retained.unwrap_or(0);
+        self.device_highlight = retained_index.unwrap_or(0);
         self.devices_note = note;
-        if retained.is_some() && self.direct_custom() {
-            self.focus_flash();
-        }
     }
 
     /// Select and inspect a base image.
@@ -426,25 +569,27 @@ impl App {
         match open_image(&path) {
             Ok(opened) => self.set_image(opened),
             Err(error) => {
-                self.base = None;
-                self.base_error = Some(format!("{}: {error}", path.display()));
+                self.loaded_image = None;
+                self.image_error = Some(format!("{}: {error}", path.display()));
                 self.recompute_plan();
+                self.normalize_focus();
             }
         }
     }
 
     fn set_image(&mut self, opened: OpenedImage) {
-        self.output = default_output_for(&opened.info.path);
+        self.draft.output = default_output_for(&opened.info.path);
         self.pending_discovery = Some((opened.info.size, false));
         self.notice = Some(format!("Selected image {}", opened.info.path.display()));
-        self.base = Some(opened);
-        self.base_error = None;
+        self.loaded_image = Some(opened);
+        self.image_error = None;
         self.recompute_plan();
+        self.normalize_focus();
     }
 
     /// A verified, previously composed image with no additional overlays.
     pub fn direct_custom(&self) -> bool {
-        self.overlays.is_empty()
+        self.draft.overlays.is_empty()
             && self.image_info().is_some_and(|info| {
                 info.verification.developer_modified && info.verification.deployable()
             })
@@ -460,10 +605,11 @@ impl App {
                     && opened.info.verification.developer_modified
                     && opened.info.verification.deployable() =>
             {
-                self.overlays.clear();
-                self.selected_overlay = 0;
+                self.draft.overlays.clear();
+                self.draft.selected_overlay = 0;
                 self.set_image(opened);
-                self.focus = MainFocus::Devices;
+                self.tab = Tab::Flash;
+                self.set_focus(ControlId::DeviceList);
                 self.notice = Some("Saved copy selected. Choose a card, then choose Flash.".into());
             }
             result => {
@@ -502,18 +648,20 @@ impl App {
                 return;
             }
         }
-        self.overlays.push(path);
-        self.selected_overlay = self.overlays.len().saturating_sub(1);
+        self.draft.overlays.push(path);
+        self.draft.selected_overlay = self.draft.overlays.len().saturating_sub(1);
         self.recompute_plan();
+        self.normalize_focus();
     }
 
     /// Remove the selected overlay (does not affect the host directory).
     pub fn remove_overlay(&mut self, index: usize) {
-        if index < self.overlays.len() {
-            self.overlays.remove(index);
-            self.selected_overlay = self
+        if index < self.draft.overlays.len() {
+            self.draft.overlays.remove(index);
+            self.draft.selected_overlay = self
+                .draft
                 .selected_overlay
-                .min(self.overlays.len().saturating_sub(1));
+                .min(self.draft.overlays.len().saturating_sub(1));
             self.recompute_plan();
         }
     }
@@ -522,31 +670,31 @@ impl App {
     pub fn move_overlay(&mut self, index: usize, up: bool) {
         let target = if up {
             index.checked_sub(1)
-        } else if index + 1 < self.overlays.len() {
+        } else if index + 1 < self.draft.overlays.len() {
             Some(index + 1)
         } else {
             None
         };
         if let Some(target) = target {
-            self.overlays.swap(index, target);
-            self.selected_overlay = target;
+            self.draft.overlays.swap(index, target);
+            self.draft.selected_overlay = target;
             self.recompute_plan();
         }
     }
 
     fn recompute_plan(&mut self) {
-        self.plan = None;
-        self.plan_error = None;
-        if self.overlays.is_empty() {
+        self.draft.plan = None;
+        self.draft.plan_error = None;
+        if self.draft.overlays.is_empty() {
             return;
         }
-        let Some(base) = &self.base else {
-            self.plan_error = Some("select a base image first".into());
+        let Some(base) = &self.loaded_image else {
+            self.draft.plan_error = Some("select a base image first".into());
             return;
         };
-        match plan_image(base, &self.overlays) {
-            Ok(plan) => self.plan = Some(plan),
-            Err(error) => self.plan_error = Some(error.to_string()),
+        match plan_image(base, &self.draft.overlays) {
+            Ok(plan) => self.draft.plan = Some(plan),
+            Err(error) => self.draft.plan_error = Some(error.to_string()),
         }
     }
 
@@ -630,7 +778,7 @@ impl App {
                 BrowserPurpose::Image => {
                     let path = entry.path;
                     self.close_browser();
-                    self.base_error = None;
+                    self.image_error = None;
                     self.select_image(path);
                 }
                 BrowserPurpose::Overlay => {
@@ -676,7 +824,7 @@ impl App {
                     refresh_browser_entries(browser);
                 } else if is_regular_or_symlink_file(&path) {
                     self.close_browser();
-                    self.base_error = None;
+                    self.image_error = None;
                     self.select_image(path);
                 } else {
                     browser.error = Some("path is not a regular image file".into());
@@ -697,15 +845,21 @@ impl App {
 
     /// Currently available main-screen actions.
     pub fn actions(&self) -> Vec<ActionItem> {
-        let image = self.base.is_some();
-        let overlays = !self.overlays.is_empty();
+        let image = self.loaded_image.is_some();
+        let overlays = !self.draft.overlays.is_empty();
         let plan_ready = self
+            .draft
             .plan
             .as_ref()
             .is_some_and(|plan| !plan.has_blocking_issues() && plan.space.sufficient);
-        let selected_device = self
-            .selected_device
-            .and_then(|index| self.devices.get(index));
+        let selected_device = self.selected_device.as_ref().and_then(|selected| {
+            let mut matches = self
+                .devices
+                .iter()
+                .filter(|current| current.path == selected.path && selected.same_snapshot(current));
+            matches.next()?;
+            matches.next().is_none().then_some(selected)
+        });
         let device_fits = selected_device.is_some_and(|device| {
             self.image_info()
                 .is_none_or(|info| device.capacity >= info.size)
@@ -735,12 +889,12 @@ impl App {
             "add an overlay directory first".into()
         } else if !plan_ready {
             "overlay plan has conflicts, invalid entries or insufficient space".into()
-        } else if self.output.is_none() {
+        } else if self.draft.output.is_none() {
             "set an output image location first".into()
         } else {
             "compose, verify and atomically publish a customised image".into()
         };
-        let save_enabled = image && overlays && plan_ready && self.output.is_some();
+        let save_enabled = image && overlays && plan_ready && self.draft.output.is_some();
         let flash_enabled = image
             && selected_device.is_some()
             && device_fits
@@ -749,8 +903,9 @@ impl App {
             "select a base image first".into()
         } else if !overlays {
             "add an overlay directory first".into()
-        } else if self.plan.is_none() {
-            self.plan_error
+        } else if self.draft.plan.is_none() {
+            self.draft
+                .plan_error
                 .clone()
                 .unwrap_or_else(|| "no plan available".into())
         } else {
@@ -782,19 +937,19 @@ impl App {
             ActionItem {
                 id: ActionId::MoveOverlayUp,
                 label: "Move overlay up".into(),
-                enabled: self.selected_overlay > 0 && overlays,
+                enabled: self.draft.selected_overlay > 0 && overlays,
                 hint: "earlier overlays have lower priority".into(),
             },
             ActionItem {
                 id: ActionId::MoveOverlayDown,
                 label: "Move overlay down".into(),
-                enabled: overlays && self.selected_overlay + 1 < self.overlays.len(),
+                enabled: overlays && self.draft.selected_overlay + 1 < self.draft.overlays.len(),
                 hint: "later overlays override earlier entries deterministically".into(),
             },
             ActionItem {
                 id: ActionId::Preview,
                 label: "Preview filesystem changes".into(),
-                enabled: image && overlays && self.plan.is_some(),
+                enabled: image && overlays && self.draft.plan.is_some(),
                 hint: preview_reason,
             },
             ActionItem {
@@ -842,8 +997,8 @@ impl App {
                 hint: "quit when no write is in progress".into(),
             },
         ];
-        if self.base.is_none()
-            && self.overlays.is_empty()
+        if self.loaded_image.is_none()
+            && self.draft.overlays.is_empty()
             && let Some((path, _)) = &self.saved_copy
         {
             actions.insert(
@@ -862,57 +1017,88 @@ impl App {
         actions
     }
 
-    fn select_action(&mut self, index: usize) {
-        let actions = self.actions();
-        let Some(action) = actions.get(index).cloned() else {
-            return;
-        };
-        if !action.enabled {
-            self.notice = Some(action.hint);
-            return;
+    fn action_enabled(&mut self, id: ActionId) -> bool {
+        match self.actions().into_iter().find(|action| action.id == id) {
+            Some(action) if action.enabled => true,
+            Some(action) => {
+                self.notice = Some(action.hint);
+                false
+            }
+            None => false,
         }
-        match action.id {
-            ActionId::OpenSaved => self.use_saved_copy(),
-            ActionId::ChooseImage => self.open_browser(BrowserPurpose::Image),
-            ActionId::AddOverlay => self.open_browser(BrowserPurpose::Overlay),
-            ActionId::RemoveOverlay => {
-                let index = self.selected_overlay;
-                self.remove_overlay(index);
-                self.notice = Some("Removed overlay".into());
+    }
+
+    fn activate_control(&mut self, control: ControlId) {
+        match control {
+            ControlId::OpenSaved => self.use_saved_copy(),
+            ControlId::BrowseImage => self.open_browser(BrowserPurpose::Image),
+            ControlId::DeviceList => {
+                let Some(device) = self.devices.get(self.device_highlight).cloned() else {
+                    return;
+                };
+                self.selected_device = Some(device.clone());
+                self.notice = Some(format!(
+                    "Selected {} ({}). Choose Flash to confirm.",
+                    device.path,
+                    device.display_name()
+                ));
+                if self.direct_custom() {
+                    self.focus_flash();
+                }
             }
-            ActionId::MoveOverlayUp => {
-                let index = self.selected_overlay;
-                self.move_overlay(index, true);
+            ControlId::RefreshDevices => {
+                self.request_refresh();
+                self.notice = Some("Refreshing eligible devices...".into());
             }
-            ActionId::MoveOverlayDown => {
-                let index = self.selected_overlay;
-                self.move_overlay(index, false);
+            ControlId::Flash => {
+                if self.action_enabled(ActionId::Flash) {
+                    self.begin_device_confirmation();
+                }
             }
-            ActionId::Preview => {
-                if self.plan.is_some() {
+            ControlId::OverlayList | ControlId::AddOverlay => {
+                self.open_browser(BrowserPurpose::Overlay);
+            }
+            ControlId::RemoveOverlay => {
+                if self.action_enabled(ActionId::RemoveOverlay) {
+                    let index = self.draft.selected_overlay;
+                    self.remove_overlay(index);
+                    self.notice = Some("Removed overlay".into());
+                }
+            }
+            ControlId::MoveOverlayUp => {
+                if self.action_enabled(ActionId::MoveOverlayUp) {
+                    let index = self.draft.selected_overlay;
+                    self.move_overlay(index, true);
+                }
+            }
+            ControlId::MoveOverlayDown => {
+                if self.action_enabled(ActionId::MoveOverlayDown) {
+                    let index = self.draft.selected_overlay;
+                    self.move_overlay(index, false);
+                }
+            }
+            ControlId::Preview => {
+                if self.action_enabled(ActionId::Preview) && self.draft.plan.is_some() {
                     self.preview_selected = 0;
                     self.preview_scroll = 0;
                     self.screen = Screen::Preview;
                     self.notice = None;
                 }
             }
-            ActionId::EditOutput => {
+            ControlId::Output => {
                 self.modal = Some(Modal::InputText {
                     value: self
+                        .draft
                         .output
                         .as_ref()
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                 });
             }
-            ActionId::RefreshDevices => {
-                self.request_refresh();
-                self.notice = Some("Refreshing eligible devices...".into());
-            }
-            ActionId::Save => self.begin_save(),
-            ActionId::Flash => self.begin_device_confirmation(),
-            ActionId::Quit => {
-                self.modal = Some(Modal::Quit { choice: YesNo::No });
+            ControlId::Save => {
+                if self.action_enabled(ActionId::Save) {
+                    self.begin_save();
+                }
             }
         }
     }
@@ -920,14 +1106,14 @@ impl App {
     fn begin_save(&mut self) {
         let (Some(image), Some(output)) = (
             self.image_info().map(|info| info.path.clone()),
-            self.output.clone(),
+            self.draft.output.clone(),
         ) else {
             self.notice = Some("select a base image and overlay first".into());
             return;
         };
         let request = DeployRequest {
             image,
-            overlays: self.overlays.clone(),
+            overlays: self.draft.overlays.clone(),
             output: Some(output),
             flash: false,
             device: None,
@@ -940,7 +1126,8 @@ impl App {
             Vec::new(),
             Some("Press r to refresh before selecting a card.".into()),
         );
-        self.focus = MainFocus::Devices;
+        self.tab = Tab::Flash;
+        self.set_focus(ControlId::DeviceList);
         self.result_scroll = 0;
         self.modal = Some(Modal::Result {
             success: false,
@@ -952,17 +1139,29 @@ impl App {
         });
     }
 
+    fn unique_selected_device(&self) -> Option<Device> {
+        let selected = self.selected_device.as_ref()?;
+        let mut matches = self
+            .devices
+            .iter()
+            .filter(|current| current.path == selected.path && selected.same_snapshot(current));
+        let current = matches.next()?;
+        matches.next().is_none().then(|| current.clone())
+    }
+
     fn begin_device_confirmation(&mut self) {
-        let Some(index) = self.selected_device else {
+        if self.selected_device.is_none() {
             self.notice = Some("select a destination card first".into());
             return;
-        };
-        if self.devices.get(index).is_none() {
-            self.selected_device = None;
-            return;
         }
+        let Some(device) = self.unique_selected_device() else {
+            self.selected_device = None;
+            self.notice = Some("selected destination changed; select it again".into());
+            return;
+        };
+        self.selected_device = Some(device.clone());
         self.modal = Some(Modal::ConfirmDevice {
-            device_index: index,
+            device: Box::new(device),
             input: String::new(),
             error: None,
         });
@@ -970,13 +1169,14 @@ impl App {
 
     fn set_confirm_error(&mut self, message: String) {
         if let Some(Modal::ConfirmDevice {
-            device_index,
+            device,
             input,
             error,
+            ..
         }) = self.modal.as_mut()
         {
             *error = Some(message);
-            let _ = (device_index, input);
+            let _ = (device, input);
         }
     }
 
@@ -990,15 +1190,10 @@ impl App {
     }
 
     fn confirm_device(&mut self) {
-        let Some(Modal::ConfirmDevice {
-            device_index,
-            input,
-            ..
-        }) = self.modal.as_ref()
-        else {
+        let Some(Modal::ConfirmDevice { device, input, .. }) = self.modal.as_ref() else {
             return;
         };
-        let device_index = *device_index;
+        let expected = device.as_ref().clone();
         let input = input.clone();
         if input.is_empty() {
             // Plain Enter cancels without changing anything.
@@ -1006,13 +1201,18 @@ impl App {
             self.notice = Some("Cancelled; nothing was written.".into());
             return;
         }
-        let Some(expected) = self.devices.get(device_index).cloned() else {
+        let Some(current) = self.devices.iter().find_map(|candidate| {
+            (candidate.path == expected.path && expected.same_snapshot(candidate))
+                .then(|| candidate.clone())
+        }) else {
             self.set_confirm_error("selected card disappeared".into());
             return;
         };
         let typed = format!("{input}\n");
         match confirm_destination(&typed, &self.devices) {
-            Ok(Some(device)) if device.path == expected.path => {
+            Ok(Some(device))
+                if device.path == expected.path && expected.same_snapshot(&current) =>
+            {
                 let image = self.image_info().map(|info| info.path.clone());
                 let Some(image) = image else {
                     self.set_confirm_error("no base image selected".into());
@@ -1020,14 +1220,14 @@ impl App {
                 };
                 let request = DeployRequest {
                     image,
-                    overlays: self.overlays.clone(),
-                    output: if self.overlays.is_empty() {
+                    overlays: self.draft.overlays.clone(),
+                    output: if self.draft.overlays.is_empty() {
                         None
                     } else {
-                        self.output.clone()
+                        self.draft.output.clone()
                     },
                     flash: true,
-                    device: Some(expected),
+                    device: Some(current),
                 };
                 self.modal = None;
                 self.begin_deploy(request);
@@ -1209,7 +1409,7 @@ impl App {
     /// Build diagnostics lines for the `v` modal.
     pub fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        match &self.base {
+        match &self.loaded_image {
             Some(opened) => {
                 lines.extend(crate::cli::inspection_lines(opened, true));
             }
@@ -1220,21 +1420,21 @@ impl App {
                 }
             }
         }
-        if let Some(error) = &self.base_error {
+        if let Some(error) = &self.image_error {
             lines.push(format!("Base image error: {error}"));
         }
-        if !self.overlays.is_empty() {
+        if !self.draft.overlays.is_empty() {
             lines.push(String::new());
             lines.push("Overlays (priority order):".into());
-            for (index, overlay) in self.overlays.iter().enumerate() {
+            for (index, overlay) in self.draft.overlays.iter().enumerate() {
                 lines.push(format!("  {}. {}", index + 1, overlay.display()));
             }
         }
-        if let Some(plan) = &self.plan {
+        if let Some(plan) = &self.draft.plan {
             lines.push(String::new());
             lines.extend(crate::cli::preview_lines(plan, true));
         }
-        if let Some(error) = &self.plan_error {
+        if let Some(error) = &self.draft.plan_error {
             lines.push(format!("Plan error: {error}"));
         }
         if let Some(note) = &self.devices_note {
@@ -1258,7 +1458,7 @@ impl App {
 
     /// Handle a key event and mutate state.
     pub fn on_key(&mut self, key: KeyEvent) {
-        if key.kind == crossterm::event::KeyEventKind::Release {
+        if key.kind != KeyEventKind::Press {
             return;
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1266,23 +1466,21 @@ impl App {
             self.handle_interrupt();
             return;
         }
-        if key.code == KeyCode::F(1) {
-            if matches!(self.modal, Some(Modal::Help { .. })) {
-                self.modal = None;
-            } else if !matches!(self.modal, Some(Modal::Result { .. })) {
-                self.modal = Some(Modal::Help { scroll: 0 });
-            }
-            return;
-        }
+        // The topmost popup owns its input until closed. A closing key is
+        // consumed here and can never reach the tab underneath.
         if self.modal.is_some() {
             self.handle_modal_key(key);
-        } else {
-            match self.screen {
-                Screen::Main => self.handle_main_key(key),
-                Screen::Browser => self.handle_browser_key(key),
-                Screen::Preview => self.handle_preview_key(key),
-                Screen::Progress => self.handle_progress_key(key),
-            }
+            return;
+        }
+        if key.code == KeyCode::F(1) {
+            self.modal = Some(Modal::Help { scroll: 0 });
+            return;
+        }
+        match self.screen {
+            Screen::Main => self.handle_main_key(key),
+            Screen::Browser => self.handle_browser_key(key),
+            Screen::Preview => self.handle_preview_key(key),
+            Screen::Progress => self.handle_progress_key(key),
         }
     }
 
@@ -1301,7 +1499,7 @@ impl App {
         let modal = self.modal.take();
         match modal {
             Some(Modal::Help { mut scroll }) => match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {}
                 KeyCode::Up | KeyCode::Char('k') => {
                     scroll = scroll.saturating_sub(1);
                     self.modal = Some(Modal::Help { scroll });
@@ -1366,10 +1564,10 @@ impl App {
                 KeyCode::Enter => {
                     let trimmed = value.trim();
                     if trimmed.is_empty() {
-                        self.output = None;
+                        self.draft.output = None;
                         self.notice = Some("Output path cleared (flash-only for overlays)".into());
                     } else {
-                        self.output = Some(PathBuf::from(trimmed));
+                        self.draft.output = Some(PathBuf::from(trimmed));
                         self.notice = Some(format!("Output set to {trimmed}"));
                     }
                 }
@@ -1391,7 +1589,7 @@ impl App {
                 _ => self.modal = Some(Modal::InputText { value }),
             },
             Some(Modal::ConfirmDevice {
-                device_index,
+                device,
                 mut input,
                 error,
             }) => match key.code {
@@ -1400,7 +1598,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.modal = Some(Modal::ConfirmDevice {
-                        device_index,
+                        device,
                         input,
                         error: None,
                     });
@@ -1409,7 +1607,7 @@ impl App {
                 KeyCode::Backspace => {
                     input.pop();
                     self.modal = Some(Modal::ConfirmDevice {
-                        device_index,
+                        device,
                         input,
                         error: None,
                     });
@@ -1420,14 +1618,14 @@ impl App {
                 {
                     input.push(ch);
                     self.modal = Some(Modal::ConfirmDevice {
-                        device_index,
+                        device,
                         input,
                         error: None,
                     });
                 }
                 _ => {
                     self.modal = Some(Modal::ConfirmDevice {
-                        device_index,
+                        device,
                         input,
                         error,
                     });
@@ -1465,7 +1663,16 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) {
+        self.normalize_focus();
         match key.code {
+            KeyCode::Left => {
+                self.select_tab(self.tab.previous());
+                self.notice = None;
+            }
+            KeyCode::Right => {
+                self.select_tab(self.tab.next());
+                self.notice = None;
+            }
             KeyCode::Char('s') if self.saved_copy.is_some() => self.use_saved_copy(),
             KeyCode::Char('q') => {
                 self.modal = Some(Modal::Quit { choice: YesNo::No });
@@ -1478,11 +1685,11 @@ impl App {
                 self.notice = Some("Refreshing eligible devices...".into());
             }
             KeyCode::Tab => {
-                self.focus = self.focus.next();
+                self.cycle_focus(true);
                 self.notice = None;
             }
             KeyCode::BackTab => {
-                self.focus = self.focus.previous();
+                self.cycle_focus(false);
                 self.notice = None;
             }
             KeyCode::Esc => {
@@ -1498,17 +1705,16 @@ impl App {
     }
 
     fn move_main(&mut self, delta: isize) {
-        match self.focus {
-            MainFocus::Image | MainFocus::Output => {}
-            MainFocus::Overlays => {
-                if self.overlays.is_empty() {
+        match self.focus() {
+            ControlId::OverlayList => {
+                if self.draft.overlays.is_empty() {
                     return;
                 }
-                let len = self.overlays.len() as isize;
-                self.selected_overlay =
-                    ((self.selected_overlay as isize + delta).rem_euclid(len)) as usize;
+                let len = self.draft.overlays.len() as isize;
+                self.draft.selected_overlay =
+                    ((self.draft.selected_overlay as isize + delta).rem_euclid(len)) as usize;
             }
-            MainFocus::Devices => {
+            ControlId::DeviceList => {
                 if self.devices.is_empty() {
                     return;
                 }
@@ -1516,78 +1722,43 @@ impl App {
                 self.device_highlight =
                     ((self.device_highlight as isize + delta).rem_euclid(len)) as usize;
             }
-            MainFocus::Actions => {
-                let len = self.actions().len() as isize;
-                if len > 0 {
-                    self.action_index =
-                        ((self.action_index as isize + delta).rem_euclid(len)) as usize;
-                }
-            }
+            _ => {}
         }
     }
 
     fn move_main_edge(&mut self, start: bool) {
-        match self.focus {
-            MainFocus::Overlays if !self.overlays.is_empty() => {
-                self.selected_overlay = if start { 0 } else { self.overlays.len() - 1 };
+        match self.focus() {
+            ControlId::OverlayList if !self.draft.overlays.is_empty() => {
+                self.draft.selected_overlay = if start {
+                    0
+                } else {
+                    self.draft.overlays.len() - 1
+                };
             }
-            MainFocus::Devices if !self.devices.is_empty() => {
+            ControlId::DeviceList if !self.devices.is_empty() => {
                 self.device_highlight = if start { 0 } else { self.devices.len() - 1 };
-            }
-            MainFocus::Actions => {
-                let len = self.actions().len();
-                if len > 0 {
-                    self.action_index = if start { 0 } else { len - 1 };
-                }
             }
             _ => {}
         }
     }
 
     fn focus_flash(&mut self) {
-        if let Some(index) = self
+        if self
             .actions()
             .iter()
-            .position(|a| a.id == ActionId::Flash && a.enabled)
+            .any(|action| action.id == ActionId::Flash && action.enabled)
         {
-            self.focus = MainFocus::Actions;
-            self.action_index = index;
+            self.tab = Tab::Flash;
+            self.select_tab(Tab::Flash);
+            self.set_focus(ControlId::Flash);
             self.notice =
                 Some("Card selected. Enter to review and confirm the exact device path.".into());
         }
     }
 
     fn activate_main(&mut self) {
-        match self.focus {
-            MainFocus::Image => self.open_browser(BrowserPurpose::Image),
-            MainFocus::Overlays => self.open_browser(BrowserPurpose::Overlay),
-            MainFocus::Output => {
-                self.modal = Some(Modal::InputText {
-                    value: self
-                        .output
-                        .as_ref()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                });
-            }
-            MainFocus::Devices => {
-                if let Some(device) = self.devices.get(self.device_highlight) {
-                    self.selected_device = Some(self.device_highlight);
-                    self.notice = Some(format!(
-                        "Selected {} ({}). Choose Flash to confirm.",
-                        device.path,
-                        device.display_name()
-                    ));
-                    if self.direct_custom() {
-                        self.focus_flash();
-                    }
-                }
-            }
-            MainFocus::Actions => {
-                let index = self.action_index;
-                self.select_action(index);
-            }
-        }
+        let control = self.focus();
+        self.activate_control(control);
     }
 
     fn handle_browser_key(&mut self, key: KeyEvent) {
@@ -1686,7 +1857,11 @@ impl App {
     }
 
     fn handle_preview_key(&mut self, key: KeyEvent) {
-        let change_count = self.plan.as_ref().map_or(0, |plan| plan.changes.len());
+        let change_count = self
+            .draft
+            .plan
+            .as_ref()
+            .map_or(0, |plan| plan.changes.len());
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.screen = Screen::Main;
