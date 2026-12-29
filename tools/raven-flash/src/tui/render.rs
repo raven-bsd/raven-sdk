@@ -304,7 +304,7 @@ fn render_modal(buf: &mut Buffer, canvas: Rect, app: &App, modal: &Modal) {
                             .into(),
                     );
                     lines.push(
-                        "  Ordered overlays: Add, Remove, Move up and Move down; Preview opens the diff."
+                        "  Overlays: Up/Down selects, Enter grabs to reorder, Esc accepts, Del removes; Preview opens the diff."
                             .into(),
                     );
                     lines.push(

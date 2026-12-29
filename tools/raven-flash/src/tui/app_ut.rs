@@ -254,11 +254,25 @@ fn overlay_add_reorder_remove_and_preview_transitions() {
     assert_eq!(conflict.kind, raven_overlay::ChangeKind::Replaced);
     assert_eq!(conflict.overlay_index, Some(2));
 
-    // Later overlay wins; moving it up reverses precedence deterministically.
-    activate_action(&mut app, ActionId::MoveOverlayUp);
+    // Up/Down lightly navigates; Enter arms bright reorder; Up swaps; Esc accepts.
+    app.set_focus(ControlId::OverlayList);
+    assert_eq!(app.draft.selected_overlay, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.draft.selected_overlay, 0);
+    assert!(!app.overlay_moving);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.draft.selected_overlay, 1);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.overlay_moving);
+    press(&mut app, KeyCode::Up);
     assert_eq!(app.draft.overlays[0], workspace.overlay_two);
     assert_eq!(app.draft.selected_overlay, 0);
+    assert!(app.overlay_moving);
     complete_plan_request(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.overlay_moving);
+    assert_eq!(app.draft.selected_overlay, 0);
+    assert!(app.notice.as_deref().unwrap().contains("accepted"));
 
     activate_action(&mut app, ActionId::Preview);
     assert_eq!(app.screen, Screen::Preview);
@@ -268,13 +282,16 @@ fn overlay_add_reorder_remove_and_preview_transitions() {
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.screen, Screen::Main);
 
-    activate_action(&mut app, ActionId::RemoveOverlay);
+    app.set_focus(ControlId::OverlayList);
+    press(&mut app, KeyCode::Delete);
     assert_eq!(app.draft.overlays, vec![workspace.overlay_one.clone()]);
+    assert_eq!(app.draft.selected_overlay, 0);
     complete_plan_request(&mut app);
     assert!(app.draft.plan.is_some());
 
     // Removing the final overlay clears the plan.
-    activate_action(&mut app, ActionId::RemoveOverlay);
+    app.set_focus(ControlId::OverlayList);
+    press(&mut app, KeyCode::Delete);
     assert!(app.draft.overlays.is_empty());
     assert!(app.draft.plan.is_none());
     assert!(

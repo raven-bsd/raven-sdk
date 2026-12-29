@@ -1205,3 +1205,104 @@ fn split_sections_and_actions_share_alignment_columns() {
         }
     }
 }
+
+#[test]
+fn overlay_reorder_uses_light_and_bright_rows_and_compact_hint() {
+    let (_image_dir, overlay_dir, mut app) = app_with_plan(true);
+    let second = overlay_dir.path().join("second-overlay");
+    write_overlay_file(&second, "etc/second.conf", b"second\n", 0o644);
+    app.add_overlay(second);
+    complete_plan_request(&mut app);
+    app.set_focus(ControlId::OverlayList);
+    app.draft.plan.as_mut().unwrap().warnings = vec![
+        "/etc/raven-demo.conf: overridden by later overlay".into(),
+        "second warning".into(),
+    ];
+
+    let render = |app: &App| render_terminal(app, 120, 40);
+    let row_style = |terminal: &Terminal<TestBackend>, needle: &str| -> ratatui::style::Style {
+        let buffer = terminal.backend().buffer();
+        for y in buffer.area.top().saturating_add(1)..buffer.area.bottom() {
+            let mut row = String::new();
+            let mut columns = Vec::new();
+            for x in buffer.area.left()..buffer.area.right() {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    columns.push((row.len(), x));
+                    row.push_str(cell.symbol());
+                }
+            }
+            if let Some(byte) = row.find(needle)
+                && let Some((_, x)) = columns.into_iter().find(|(offset, _)| *offset == byte)
+                && let Some(cell) = buffer.cell((x, y))
+            {
+                return cell.style();
+            }
+        }
+        panic!("overlay row style not found");
+    };
+
+    let light = row_style(&render(&app), "second-overlay");
+    assert_eq!(light.bg, Some(app.theme.selected));
+    let normal = render_app(&app, 120, 40);
+    assert!(normal.contains("Add"));
+    assert!(normal.contains("Preview"));
+    assert!(!normal.contains("Esc confirm"));
+    // Compact directory name is separated from the Changes column.
+    let overlay_line = normal
+        .lines()
+        .find(|line| line.contains("second-overlay"))
+        .expect("compact overlay row");
+    assert!(
+        overlay_line.contains(".../second-overlay"),
+        "{overlay_line}"
+    );
+    assert!(!overlay_line.contains("second-overlay1"), "{overlay_line}");
+    // All warnings are shown and the summary is not pushed to the bottom.
+    assert!(normal.contains("Warning: /etc/raven-demo.conf: overridden by later"));
+    assert!(normal.contains("second warning"));
+    let warning_y = normal
+        .lines()
+        .position(|line| line.contains("overridden by later"))
+        .unwrap();
+    let output_y = normal
+        .lines()
+        .position(|line| line.contains("Output image"))
+        .unwrap();
+    assert!(warning_y < output_y);
+    let overlay_section_y = normal
+        .lines()
+        .position(|line| line.contains("Overlays 2 directories"))
+        .unwrap();
+    assert!(
+        output_y - overlay_section_y <= 16,
+        "unnecessary overlay reserve"
+    );
+
+    // Enter switches the selected row to the bright reorder highlight and
+    // replaces the button bar with the compact movement hint.
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.overlay_moving);
+    let bright_terminal = render(&app);
+    let bright = row_style(&bright_terminal, "second-overlay");
+    assert_eq!(bright.bg, Some(app.theme.button_selected_bg));
+    assert_eq!(bright.fg, Some(app.theme.button_fg));
+    assert!(bright.add_modifier.contains(ratatui::style::Modifier::BOLD));
+    let moving = buffer_text(&bright_terminal);
+    assert!(moving.contains("Esc confirm") || moving.contains("Esc accept"));
+    assert!(moving.contains("Del delete"));
+    assert!(!moving.contains("Add\n") && !moving.contains("Preview\n"));
+
+    app.on_key(key(KeyCode::Up));
+    assert_eq!(
+        app.draft.overlays[0],
+        overlay_dir.path().join("second-overlay")
+    );
+    complete_plan_request(&mut app);
+    app.on_key(key(KeyCode::Esc));
+    assert!(!app.overlay_moving);
+    let after = render_app(&app, 120, 40);
+    assert!(after.contains("Add"));
+    assert!(after.contains("Preview"));
+    assert!(!after.contains("Esc confirm"));
+    assert!(!after.contains("Esc accept"));
+}

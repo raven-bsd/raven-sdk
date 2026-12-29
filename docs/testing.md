@@ -69,7 +69,8 @@ restoration. They require neither sudo nor a card reader.
 - **TUI state** (`tui/app_ut.rs`) — browser enumeration only of opened
   directories, parent navigation, direct path entry, errors/cancellation,
   image selection, overlay add/remove/reorder, plan recomputation, preview
-  navigation, conflict blocking, explicit device selection, single-action
+  navigation, overlay light/bright reorder with Enter/Esc/Del, conflict blocking,
+  explicit device selection, single-action
   binding and invalidation, cancellation without write, no automatic device
   selection, automatic inventory updates without preselecting or clearing
   matching identity, async image verification/generation rejection, async plan

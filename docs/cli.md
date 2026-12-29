@@ -129,10 +129,13 @@ result screen offers Done, Flash another or Quit. Flash another keeps the
 verified image, clears the destination and requires a fresh explicit selection.
 Save-only results report the saved location and never show card-removal advice.
 
-In the **Customise** pane, ordered overlays can be added, removed and reordered
-from the active Tab focus; View/Change and Save actions use the same solid
-marmalade/rtop button style as the modal Yes/No controls. Saving publishes a new
-non-colliding output name such as
+In the **Customise** pane, Up/Down selects an overlay row with a light
+highlight; Enter grabs it with a bright highlight so Up/Down reorders it, Esc
+accepts the new position and returns to the light selection, and Del removes
+the selected overlay. The buttons bar contains only Add and Preview when not
+reordering; while reordering it is replaced by a compact single-line hint.
+View/Change and Save actions use the same solid marmalade/rtop button style as
+the modal Yes/No controls. Saving publishes a new non-colliding output name such as
 `demo-custom.img` or `demo-custom-2.img`, verifies the bytes and sidecars, clears
 only the applied draft and selects the copy on Flash without replaying overlays.
 `f` opens the effective image filesystem popup (`Del` stages reversible

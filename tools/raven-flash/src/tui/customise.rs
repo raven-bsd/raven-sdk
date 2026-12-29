@@ -14,6 +14,7 @@ use ratatui_glamour::{
     table::{HEADER_ROW, Table},
 };
 use raven_overlay::ChangeKind;
+use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{ActionId, App, ControlId};
@@ -22,325 +23,29 @@ use super::render::{
     path_tail, put, sanitize_controls, section_rule, shorten_suffix, truncate_text, wrap_words,
 };
 
-pub(super) fn render(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
-    if body.width == 0 || body.height == 0 {
-        return;
+fn overlay_control_height(app: &App, width: u16) -> u16 {
+    if app.overlay_moving {
+        return 1;
     }
-    let mut y = body.y;
-    let mut remaining = body.height;
-    if let Some(action) = action
-        && action.y < body.bottom()
-    {
-        remaining = action.y.saturating_sub(body.y);
+    if width == 0 {
+        return 0;
     }
-    let _ = &mut y;
-    let output_h = 3.min(remaining);
-    let summary_h = 6.min(remaining.saturating_sub(output_h));
-    let overlays_h = remaining.saturating_sub(output_h + summary_h);
-
-    if overlays_h > 0 {
-        render_customise_overlays(
-            buf,
-            Rect {
-                x: body.x,
-                y,
-                width: body.width,
-                height: overlays_h,
-            },
-            app,
-        );
-        y = y.saturating_add(overlays_h);
-    }
-
-    if summary_h > 0 {
-        render_customise_summary(
-            buf,
-            Rect {
-                x: body.x,
-                y,
-                width: body.width,
-                height: summary_h,
-            },
-            app,
-        );
-        y = y.saturating_add(summary_h);
-    }
-
-    if output_h > 0 {
-        render_customise_output(
-            buf,
-            Rect {
-                x: body.x,
-                y,
-                width: body.width,
-                height: output_h,
-            },
-            app,
-        );
-    }
-
-    if let Some(action) = action {
-        render_customise_action(buf, action, app);
-    }
-}
-
-fn render_customise_overlays(buf: &mut Buffer, area: Rect, app: &App) {
-    let theme = app.theme;
-    let detail = format!(
-        "{} director{}",
-        app.draft.overlays.len(),
-        if app.draft.overlays.len() == 1 {
-            "y"
-        } else {
-            "ies"
-        }
-    );
-    let content = inset(section_rule(buf, area, app, "Overlays", &detail));
-    if content.width == 0 || content.height == 0 {
-        return;
-    }
-    let controls = [
-        ("Add", ControlId::AddOverlay, true),
-        (
-            "Remove",
-            ControlId::RemoveOverlay,
-            !app.draft.overlays.is_empty(),
-        ),
-        (
-            "Move up",
-            ControlId::MoveOverlayUp,
-            app.draft.selected_overlay > 0 && !app.draft.overlays.is_empty(),
-        ),
-        (
-            "Move down",
-            ControlId::MoveOverlayDown,
-            app.draft.overlays.len() > app.draft.selected_overlay.saturating_add(1),
-        ),
-        ("Preview", ControlId::Preview, app.draft.plan.is_some()),
-    ];
-    let focus = app.focus();
     let gap = 2u16;
-    let mut x = content.x;
-    let mut row_y = content.y;
-    let mut placed = Vec::new();
-    for (label, control, enabled) in controls {
-        let width = button_width(label).min(content.width);
-        if x > content.x && x.saturating_add(width) > content.right() {
-            x = content.x;
-            row_y = row_y.saturating_add(1);
+    let mut x = 0u16;
+    let mut rows = 1u16;
+    for label in ["Add", "Preview"] {
+        let button = button_width(label).min(width);
+        if x > 0 && x.saturating_add(button) > width {
+            rows = rows.saturating_add(1);
+            x = 0;
         }
-        if row_y >= content.bottom() {
-            break;
-        }
-        placed.push((label, control, enabled, x, row_y, width));
-        x = x.saturating_add(width).saturating_add(gap);
+        x = x.saturating_add(button).saturating_add(gap);
     }
-    let controls_bottom = placed
-        .last()
-        .map(|(_, _, _, _, y, _)| y.saturating_add(1))
-        .unwrap_or(content.y);
-    for (label, control, enabled, x, y, width) in placed {
-        draw_button(
-            buf,
-            Rect::new(x, y, width, 1),
-            label,
-            focus == control,
-            enabled,
-            theme,
-        );
-    }
-    let list_area = Rect {
-        y: controls_bottom.saturating_add(u16::from(controls_bottom < content.bottom())),
-        height: content
-            .bottom()
-            .saturating_sub(controls_bottom)
-            .saturating_sub(u16::from(controls_bottom < content.bottom())),
-        ..content
-    };
-    if list_area.height == 0 || list_area.y >= list_area.bottom() {
-        return;
-    }
-    if app.draft.overlays.is_empty() {
-        put(
-            buf,
-            list_area.x,
-            list_area.y,
-            list_area.width,
-            "No overlay directories. Choose Add overlay to append one.",
-            Style::new().fg(theme.muted),
-        );
-        return;
-    }
-    let selected_overlay = app.draft.selected_overlay;
-    let focus_overlays = focus == ControlId::OverlayList;
-    let header_style = Style::new()
-        .fg(theme.success[2])
-        .add_modifier(Modifier::BOLD);
-    let selected_row = Style::new().fg(theme.fg).bg(theme.selected);
-    let normal = Style::new().fg(theme.fg);
-    let muted = Style::new().fg(theme.muted);
-    let compact = list_area.width < 90;
-    let table = if compact {
-        let total = usize::from(list_area.width.max(1));
-        let max_changes = app
-            .draft
-            .overlays
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.overlay_index == Some(index + 1))
-                        .count()
-                });
-                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.overlay_index == Some(index + 1))
-                        .map(|change| change.size)
-                        .sum()
-                });
-                if changes > 0 {
-                    format!("{} · {}", changes, compact_size(size)).width()
-                } else {
-                    1
-                }
-            })
-            .max()
-            .unwrap_or(1)
-            .max("Changes".len());
-        let changes_width = max_changes.min(total.saturating_sub(9)).max(4);
-        let directory_width = total.saturating_sub(changes_width).saturating_sub(1).max(4);
-        let rows: Vec<Vec<String>> = app
-            .draft
-            .overlays
-            .iter()
-            .enumerate()
-            .map(|(index, overlay)| {
-                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.overlay_index == Some(index + 1))
-                        .count()
-                });
-                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.overlay_index == Some(index + 1))
-                        .map(|change| change.size)
-                        .sum()
-                });
-                let path = sanitize_controls(&overlay.display().to_string());
-                vec![
-                    path_tail(&path, directory_width as u16),
-                    truncate_text(
-                        &if changes > 0 {
-                            format!("{} · {}", changes, compact_size(size))
-                        } else {
-                            "0".into()
-                        },
-                        changes_width,
-                    ),
-                ]
-            })
-            .collect();
-        Table::new()
-            .headers([
-                truncate_text("Directory", directory_width),
-                truncate_text("Changes", changes_width),
-            ])
-            .rows(rows)
-            .border(Border::empty())
-            .border_top(false)
-            .border_bottom(false)
-            .border_left(false)
-            .border_right(false)
-            .border_header(false)
-            .border_column(false)
-            .wrap(false)
-            .height(list_area.height)
-            .style_fn(move |row, column| {
-                if row == HEADER_ROW {
-                    header_style
-                } else if focus_overlays && row as usize == selected_overlay {
-                    selected_row
-                } else if column == 1 {
-                    muted
-                } else {
-                    normal
-                }
-            })
-    } else {
-        let rows: Vec<Vec<String>> = app
-            .draft
-            .overlays
-            .iter()
-            .enumerate()
-            .map(|(index, overlay)| {
-                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.overlay_index == Some(index + 1))
-                        .count()
-                });
-                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.overlay_index == Some(index + 1))
-                        .map(|change| change.size)
-                        .sum()
-                });
-                let path = sanitize_controls(&overlay.display().to_string());
-                vec![
-                    (index + 1).to_string(),
-                    path_tail(&path, list_area.width.saturating_sub(18)),
-                    if changes > 0 {
-                        changes.to_string()
-                    } else {
-                        "—".into()
-                    },
-                    if changes > 0 {
-                        compact_size(size)
-                    } else {
-                        "—".into()
-                    },
-                ]
-            })
-            .collect();
-        Table::new()
-            .headers(["Priority", "Directory", "Files", "Size"])
-            .rows(rows)
-            .border(Border::empty())
-            .border_top(false)
-            .border_bottom(false)
-            .border_left(false)
-            .border_right(false)
-            .border_header(false)
-            .border_column(false)
-            .wrap(false)
-            .height(list_area.height)
-            .style_fn(move |row, column| {
-                if row == HEADER_ROW {
-                    header_style
-                } else if focus_overlays && row as usize == selected_overlay {
-                    selected_row
-                } else if column == 0 || column == 2 || column == 3 {
-                    muted
-                } else {
-                    normal
-                }
-            })
-    };
-    (&table).render(list_area, buf);
+    rows
 }
 
-fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
+fn customise_summary_lines(app: &App) -> Vec<(String, Style)> {
     let theme = app.theme;
-    let content = inset(section_rule(buf, area, app, "Image filesystem", ""));
-    if content.width == 0 || content.height == 0 {
-        return;
-    }
     let mut lines: Vec<(String, Style)> = Vec::new();
     match &app.draft.plan {
         Some(plan) => {
@@ -404,12 +109,13 @@ fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
                     },
                 ),
             ));
-            if let Some(missing) = plan.missing_libraries.first() {
+            for missing in &plan.missing_libraries {
                 lines.push((
                     format!("Missing library: {missing}"),
                     Style::new().fg(theme.warning[1]),
                 ));
-            } else if let Some(warning) = plan.warnings.first() {
+            }
+            for warning in &plan.warnings {
                 lines.push((
                     format!("Warning: {warning}"),
                     Style::new().fg(theme.warning[1]),
@@ -419,7 +125,12 @@ fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
         None => {
             if let Some(error) = &app.draft.plan_error {
                 lines.push((error.clone(), Style::new().fg(theme.error[1])));
-            } else if app.draft.overlays.is_empty() {
+            } else if app.plan_recalculation_pending() {
+                lines.push((
+                    "Recalculating overlay plan...".into(),
+                    Style::new().fg(theme.muted),
+                ));
+            } else if app.draft.overlays.is_empty() && app.draft.deletions.is_empty() {
                 lines.push((
                     "Add an overlay directory to stage changes.".into(),
                     Style::new().fg(theme.muted),
@@ -432,14 +143,410 @@ fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
             }
         }
     }
-    let width = usize::from(content.width.max(1));
+    lines
+}
+
+fn wrapped_summary_lines(app: &App, width: usize) -> Vec<(String, Style)> {
     let mut wrapped = Vec::new();
-    for (text, style) in lines {
+    for (text, style) in customise_summary_lines(app) {
         for line in wrap_words(&[text], width) {
             wrapped.push((line, style));
         }
     }
-    draw_plain_lines(buf, content, &wrapped, 0);
+    wrapped
+}
+
+pub(super) fn render(buf: &mut Buffer, body: Rect, action: Option<Rect>, app: &App) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let mut remaining = body.height;
+    if let Some(action) = action
+        && action.y < body.bottom()
+    {
+        remaining = action.y.saturating_sub(body.y);
+    }
+    if remaining == 0 {
+        if let Some(action) = action {
+            render_customise_action(buf, action, app);
+        }
+        return;
+    }
+    let content_width = body.width.saturating_sub(2).max(1);
+    let content_width_usize = usize::from(content_width);
+    let output_needed = 3u16.min(remaining);
+    let summary_needed = (1u16
+        .saturating_add(wrapped_summary_lines(app, content_width_usize).len() as u16))
+    .min(remaining);
+    let controls_rows = overlay_control_height(app, content_width);
+    let overlay_body = controls_rows.saturating_add(if app.draft.overlays.is_empty() {
+        1
+    } else {
+        1u16.saturating_add(app.draft.overlays.len() as u16)
+    });
+    let overlays_needed = 1u16.saturating_add(overlay_body);
+
+    let mut overlays_h = overlays_needed.min(remaining.saturating_sub(output_needed));
+    let mut summary_h = summary_needed.min(
+        remaining
+            .saturating_sub(output_needed)
+            .saturating_sub(overlays_h),
+    );
+    if summary_h < summary_needed {
+        let min_overlays = 1u16
+            .saturating_add(controls_rows)
+            .saturating_add(1)
+            .min(overlays_h);
+        let deficit = summary_needed.saturating_sub(summary_h);
+        let give = deficit.min(overlays_h.saturating_sub(min_overlays));
+        overlays_h = overlays_h.saturating_sub(give);
+        summary_h = summary_h.saturating_add(give);
+    }
+    let output_h = output_needed.min(
+        remaining
+            .saturating_sub(overlays_h)
+            .saturating_sub(summary_h),
+    );
+    let mut y = body.y;
+
+    if overlays_h > 0 {
+        render_customise_overlays(
+            buf,
+            Rect {
+                x: body.x,
+                y,
+                width: body.width,
+                height: overlays_h,
+            },
+            app,
+        );
+        y = y.saturating_add(overlays_h);
+    }
+
+    if summary_h > 0 {
+        render_customise_summary(
+            buf,
+            Rect {
+                x: body.x,
+                y,
+                width: body.width,
+                height: summary_h,
+            },
+            app,
+        );
+        y = y.saturating_add(summary_h);
+    }
+
+    if output_h > 0 {
+        render_customise_output(
+            buf,
+            Rect {
+                x: body.x,
+                y,
+                width: body.width,
+                height: output_h,
+            },
+            app,
+        );
+    }
+
+    if let Some(action) = action {
+        render_customise_action(buf, action, app);
+    }
+}
+
+fn render_customise_overlays(buf: &mut Buffer, area: Rect, app: &App) {
+    let theme = app.theme;
+    let detail = format!(
+        "{} director{}",
+        app.draft.overlays.len(),
+        if app.draft.overlays.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        }
+    );
+    let content = inset(section_rule(buf, area, app, "Overlays", &detail));
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let focus = app.focus();
+    let controls_bottom = if app.overlay_moving {
+        let hint = if app.ascii {
+            "Arrows move  Esc accept  Del delete"
+        } else {
+            "↑↓ move  Esc confirm  Del delete"
+        };
+        put(
+            buf,
+            content.x,
+            content.y,
+            content.width,
+            &shorten_suffix(hint, usize::from(content.width)),
+            Style::new()
+                .fg(theme.warning[1])
+                .add_modifier(Modifier::BOLD),
+        );
+        content.y.saturating_add(1)
+    } else {
+        let controls = [
+            ("Add", ControlId::AddOverlay, true),
+            ("Preview", ControlId::Preview, app.draft.plan.is_some()),
+        ];
+        let gap = 2u16;
+        let mut x = content.x;
+        let mut row_y = content.y;
+        let mut placed = Vec::new();
+        for (label, control, enabled) in controls {
+            let width = button_width(label).min(content.width);
+            if x > content.x && x.saturating_add(width) > content.right() {
+                x = content.x;
+                row_y = row_y.saturating_add(1);
+            }
+            if row_y >= content.bottom() {
+                break;
+            }
+            placed.push((label, control, enabled, x, row_y, width));
+            x = x.saturating_add(width).saturating_add(gap);
+        }
+        let bottom = placed
+            .last()
+            .map(|(_, _, _, _, y, _)| y.saturating_add(1))
+            .unwrap_or(content.y);
+        for (label, control, enabled, x, y, width) in placed {
+            draw_button(
+                buf,
+                Rect::new(x, y, width, 1),
+                label,
+                focus == control,
+                enabled,
+                theme,
+            );
+        }
+        bottom
+    };
+    let list_area = Rect {
+        y: controls_bottom,
+        height: content.bottom().saturating_sub(controls_bottom),
+        ..content
+    };
+    if list_area.height == 0 || list_area.y >= list_area.bottom() {
+        return;
+    }
+    if app.draft.overlays.is_empty() {
+        put(
+            buf,
+            list_area.x,
+            list_area.y,
+            list_area.width,
+            "No overlay directories. Choose Add to append one.",
+            Style::new().fg(theme.muted),
+        );
+        return;
+    }
+    let selected_overlay = app.draft.selected_overlay;
+    let focus_overlays = focus == ControlId::OverlayList;
+    let moving = app.overlay_moving && focus_overlays;
+    let header_style = Style::new()
+        .fg(theme.success[2])
+        .add_modifier(Modifier::BOLD);
+    let selected_row = Style::new().fg(theme.fg).bg(theme.selected);
+    let bright_row = Style::new()
+        .fg(theme.button_fg)
+        .bg(theme.button_selected_bg)
+        .add_modifier(Modifier::BOLD);
+    let normal = Style::new().fg(theme.fg);
+    let muted = Style::new().fg(theme.muted);
+    let selected_style = if moving { bright_row } else { selected_row };
+    let y_offset = selected_overlay
+        .saturating_add(2)
+        .saturating_sub(usize::from(list_area.height));
+    let compact = list_area.width < 90;
+    let table = if compact {
+        let total = usize::from(list_area.width.max(1));
+        let max_changes = app
+            .draft
+            .overlays
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .count()
+                });
+                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .map(|change| change.size)
+                        .sum()
+                });
+                if changes > 0 {
+                    format!("{} · {}", changes, compact_size(size)).width()
+                } else {
+                    1
+                }
+            })
+            .max()
+            .unwrap_or(1)
+            .max("Changes".len());
+        let changes_width = max_changes
+            .saturating_add(1)
+            .min(total.saturating_sub(9))
+            .max(5);
+        let directory_width = total.saturating_sub(changes_width).clamp(4, 34);
+        let rows: Vec<Vec<String>> = app
+            .draft
+            .overlays
+            .iter()
+            .enumerate()
+            .map(|(index, overlay)| {
+                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .count()
+                });
+                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .map(|change| change.size)
+                        .sum()
+                });
+                let path = sanitize_controls(&overlay.display().to_string());
+                vec![
+                    compact_overlay_path(&path, directory_width as u16),
+                    format!(
+                        " {}",
+                        truncate_text(
+                            &if changes > 0 {
+                                format!("{} · {}", changes, compact_size(size))
+                            } else {
+                                "0".into()
+                            },
+                            changes_width.saturating_sub(1),
+                        )
+                    ),
+                ]
+            })
+            .collect();
+        Table::new()
+            .headers([
+                truncate_text("Directory", directory_width),
+                format!(
+                    " {}",
+                    truncate_text("Changes", changes_width.saturating_sub(1))
+                ),
+            ])
+            .rows(rows)
+            .border(Border::empty())
+            .border_top(false)
+            .border_bottom(false)
+            .border_left(false)
+            .border_right(false)
+            .border_header(false)
+            .border_column(false)
+            .wrap(false)
+            .height(list_area.height)
+            .y_offset(y_offset)
+            .style_fn(move |row, column| {
+                if row == HEADER_ROW {
+                    header_style
+                } else if focus_overlays && row as usize == selected_overlay {
+                    selected_style
+                } else if column == 1 {
+                    muted
+                } else {
+                    normal
+                }
+            })
+    } else {
+        let rows: Vec<Vec<String>> = app
+            .draft
+            .overlays
+            .iter()
+            .enumerate()
+            .map(|(index, overlay)| {
+                let changes = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .count()
+                });
+                let size: u64 = app.draft.plan.as_ref().map_or(0, |plan| {
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.overlay_index == Some(index + 1))
+                        .map(|change| change.size)
+                        .sum()
+                });
+                let path = sanitize_controls(&overlay.display().to_string());
+                vec![
+                    (index + 1).to_string(),
+                    compact_overlay_path(&path, list_area.width.saturating_sub(18)),
+                    if changes > 0 {
+                        changes.to_string()
+                    } else {
+                        "—".into()
+                    },
+                    if changes > 0 {
+                        compact_size(size)
+                    } else {
+                        "—".into()
+                    },
+                ]
+            })
+            .collect();
+        Table::new()
+            .headers(["Priority", "Directory", "Files", "Size"])
+            .rows(rows)
+            .border(Border::empty())
+            .border_top(false)
+            .border_bottom(false)
+            .border_left(false)
+            .border_right(false)
+            .border_header(false)
+            .border_column(false)
+            .wrap(false)
+            .height(list_area.height)
+            .y_offset(y_offset)
+            .style_fn(move |row, column| {
+                if row == HEADER_ROW {
+                    header_style
+                } else if focus_overlays && row as usize == selected_overlay {
+                    selected_style
+                } else if column == 0 || column == 2 || column == 3 {
+                    muted
+                } else {
+                    normal
+                }
+            })
+    };
+    (&table).render(list_area, buf);
+}
+
+fn compact_overlay_path(path: &str, width: u16) -> String {
+    let width = usize::from(width.max(1));
+    let candidate = Path::new(path);
+    if let Some(name) = candidate.file_name() {
+        let compact = format!(".../{}", name.to_string_lossy());
+        if compact.width() <= width {
+            return compact;
+        }
+    }
+    path_tail(path, width as u16)
+}
+
+fn render_customise_summary(buf: &mut Buffer, area: Rect, app: &App) {
+    let content = inset(section_rule(buf, area, app, "Image filesystem", ""));
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let lines = wrapped_summary_lines(app, usize::from(content.width.max(1)));
+    draw_plain_lines(buf, content, &lines, 0);
 }
 
 fn render_customise_output(buf: &mut Buffer, area: Rect, app: &App) {

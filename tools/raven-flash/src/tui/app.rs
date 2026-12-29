@@ -53,12 +53,6 @@ pub enum ControlId {
     OverlayList,
     /// Append an overlay directory.
     AddOverlay,
-    /// Remove the highlighted overlay from the draft.
-    RemoveOverlay,
-    /// Raise the highlighted overlay priority.
-    MoveOverlayUp,
-    /// Lower the highlighted overlay priority.
-    MoveOverlayDown,
     /// Open the filesystem change preview.
     Preview,
     /// Edit the output image location.
@@ -234,12 +228,6 @@ pub enum ActionId {
     ChooseImage,
     /// Add overlay directory.
     AddOverlay,
-    /// Remove selected overlay.
-    RemoveOverlay,
-    /// Move selected overlay up.
-    MoveOverlayUp,
-    /// Move selected overlay down.
-    MoveOverlayDown,
     /// Open change preview.
     Preview,
     /// Edit output image location.
@@ -260,9 +248,6 @@ impl ActionId {
             Self::OpenSaved => return None,
             Self::ChooseImage => ControlId::BrowseImage,
             Self::AddOverlay => ControlId::AddOverlay,
-            Self::RemoveOverlay => ControlId::RemoveOverlay,
-            Self::MoveOverlayUp => ControlId::MoveOverlayUp,
-            Self::MoveOverlayDown => ControlId::MoveOverlayDown,
             Self::Preview => ControlId::Preview,
             Self::EditOutput => ControlId::Output,
             Self::Save => ControlId::Save,
@@ -531,6 +516,8 @@ pub struct App {
     pub devices_note: Option<String>,
     /// Focused control across the split Flash and Customise panels.
     focus: ControlId,
+    /// Overlay list reorder mode: bright highlight and arrow movement.
+    pub overlay_moving: bool,
     /// Transient notice line.
     pub notice: Option<String>,
     /// Active browser.
@@ -661,6 +648,7 @@ impl App {
             selected_device: None,
             devices_note: None,
             focus: ControlId::BrowseImage,
+            overlay_moving: false,
             notice: None,
             browser: None,
             preview_selected: 0,
@@ -718,9 +706,6 @@ impl App {
             ControlId::Flash,
             ControlId::OverlayList,
             ControlId::AddOverlay,
-            ControlId::RemoveOverlay,
-            ControlId::MoveOverlayUp,
-            ControlId::MoveOverlayDown,
             ControlId::Preview,
             ControlId::Output,
             ControlId::Save,
@@ -740,6 +725,9 @@ impl App {
             self.pending_flash_intent = None;
             self.flash_armed = false;
             self.single_action_suppressed = false;
+            if control != ControlId::OverlayList {
+                self.overlay_moving = false;
+            }
         }
         if self.visible_controls().contains(&control) {
             self.focus = control;
@@ -1111,6 +1099,7 @@ impl App {
                 return;
             }
         }
+        self.overlay_moving = false;
         self.draft.overlays.push(path);
         self.draft.selected_overlay = self.draft.overlays.len().saturating_sub(1);
         self.recompute_plan();
@@ -1120,6 +1109,7 @@ impl App {
     /// Remove the selected overlay (does not affect the host directory).
     pub fn remove_overlay(&mut self, index: usize) {
         if index < self.draft.overlays.len() {
+            self.overlay_moving = false;
             self.draft.overlays.remove(index);
             self.draft.selected_overlay = self
                 .draft
@@ -1742,28 +1732,6 @@ impl App {
                 hint: "browse directories and append an ordered overlay".into(),
             },
             ActionItem {
-                id: ActionId::RemoveOverlay,
-                label: "Remove selected overlay".into(),
-                enabled: overlays,
-                hint: if overlays {
-                    "remove the highlighted overlay from the list".into()
-                } else {
-                    "no overlays selected".into()
-                },
-            },
-            ActionItem {
-                id: ActionId::MoveOverlayUp,
-                label: "Move overlay up".into(),
-                enabled: self.draft.selected_overlay > 0 && overlays,
-                hint: "earlier overlays have lower priority".into(),
-            },
-            ActionItem {
-                id: ActionId::MoveOverlayDown,
-                label: "Move overlay down".into(),
-                enabled: overlays && self.draft.selected_overlay + 1 < self.draft.overlays.len(),
-                hint: "later overlays override earlier entries deterministically".into(),
-            },
-            ActionItem {
                 id: ActionId::Preview,
                 label: "Preview filesystem changes".into(),
                 enabled: image && edits && self.draft.plan.is_some(),
@@ -1860,28 +1828,15 @@ impl App {
                     self.notice = Some("Preparing reviewed Flash activation...".into());
                 }
             }
-            ControlId::OverlayList | ControlId::AddOverlay => {
-                self.open_browser(BrowserPurpose::Overlay);
-            }
-            ControlId::RemoveOverlay => {
-                if self.action_enabled(ActionId::RemoveOverlay) {
-                    let index = self.draft.selected_overlay;
-                    self.remove_overlay(index);
-                    self.notice = Some("Removed overlay".into());
+            ControlId::OverlayList => {
+                if self.draft.overlays.is_empty() {
+                    self.notice = Some("Add an overlay directory first.".into());
+                } else {
+                    self.overlay_moving = true;
+                    self.notice = None;
                 }
             }
-            ControlId::MoveOverlayUp => {
-                if self.action_enabled(ActionId::MoveOverlayUp) {
-                    let index = self.draft.selected_overlay;
-                    self.move_overlay(index, true);
-                }
-            }
-            ControlId::MoveOverlayDown => {
-                if self.action_enabled(ActionId::MoveOverlayDown) {
-                    let index = self.draft.selected_overlay;
-                    self.move_overlay(index, false);
-                }
-            }
+            ControlId::AddOverlay => self.open_browser(BrowserPurpose::Overlay),
             ControlId::Preview => {
                 if self.action_enabled(ActionId::Preview) && self.draft.plan.is_some() {
                     self.open_changes();
@@ -3567,10 +3522,20 @@ impl App {
                 self.notice = None;
             }
             KeyCode::Esc => {
-                if self.image_verification_pending() {
+                if self.overlay_moving {
+                    self.overlay_moving = false;
+                    self.notice = Some("Overlay position accepted.".into());
+                } else if self.image_verification_pending() {
                     self.cancel_image_verification();
                 } else {
                     self.notice = None;
+                }
+            }
+            KeyCode::Delete => {
+                if self.focus() == ControlId::OverlayList && !self.draft.overlays.is_empty() {
+                    let index = self.draft.selected_overlay;
+                    self.remove_overlay(index);
+                    self.notice = Some("Removed overlay".into());
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_main(-1),
@@ -3588,9 +3553,14 @@ impl App {
                 if self.draft.overlays.is_empty() {
                     return;
                 }
-                let len = self.draft.overlays.len() as isize;
-                self.draft.selected_overlay =
-                    ((self.draft.selected_overlay as isize + delta).rem_euclid(len)) as usize;
+                if self.overlay_moving {
+                    let index = self.draft.selected_overlay;
+                    self.move_overlay(index, delta < 0);
+                } else {
+                    let len = self.draft.overlays.len() as isize;
+                    self.draft.selected_overlay =
+                        ((self.draft.selected_overlay as isize + delta).rem_euclid(len)) as usize;
+                }
             }
             ControlId::DeviceList => {
                 if self.devices.is_empty() {
@@ -3606,7 +3576,7 @@ impl App {
 
     fn move_main_edge(&mut self, start: bool) {
         match self.focus() {
-            ControlId::OverlayList if !self.draft.overlays.is_empty() => {
+            ControlId::OverlayList if !self.draft.overlays.is_empty() && !self.overlay_moving => {
                 self.draft.selected_overlay = if start {
                     0
                 } else {

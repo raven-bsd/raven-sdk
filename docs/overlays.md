@@ -31,9 +31,10 @@ examples/overlay/
   directories.
 - **Ordering.** Repeated `--overlay` arguments are applied in the given order:
   earlier overlays have lower priority, later overlays override earlier entries
-  at the same path. Overlay removal and reordering are available from the
-  Customise pane, which also supports reversible guest deletions and export of a
-  standalone `.raven-overlay.toml` removal layer. Final mutation order is
+  at the same path. In the Customise pane, Up/Down lightly selects an overlay;
+  Enter grabs it (bright highlight) for Up/Down repositioning, Esc accepts the
+  position, and Del removes it. The pane also supports reversible guest
+  deletions and export of a standalone `.raven-overlay.toml` removal layer. Final mutation order is
   deterministic (parents before children, lexical paths).
 - **Unchanged entries.** An overlay file whose content, mode and ownership
   already match the base image is classified `Unchanged` and is not rewritten.
