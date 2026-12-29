@@ -33,10 +33,13 @@ examples/overlay/
   earlier overlays have lower priority, later overlays override earlier entries
   at the same path. In the Customise pane, Up/Down lightly selects an overlay;
   Enter grabs it (bright highlight) for Up/Down repositioning, Esc accepts the
-  position, and Del removes it. Adding the same canonical overlay directory
-  more than once is refused. The pane also supports reversible guest
-  deletions and export of a standalone `.raven-overlay.toml` removal layer. Final mutation order is
-  deterministic (parents before children, lexical paths).
+  position, and Del removes it. While reordering, the Add/Preview button bar is
+  replaced by a compact single-line movement hint. Adding the same canonical
+  overlay directory more than once (including alternate path spellings) is
+  refused with a notice and leaves the list unchanged. The pane also supports
+  reversible guest deletions and export of a standalone `.raven-overlay.toml`
+  removal layer. Final mutation order is deterministic (parents before
+  children, lexical paths).
 - **Unchanged entries.** An overlay file whose content, mode and ownership
   already match the base image is classified `Unchanged` and is not rewritten.
   Existing directories are always `Unchanged`.

@@ -115,10 +115,10 @@ automatic and passive; there is no manual refresh key or button. At startup a
 newest local SDK copy is shown in the Image section and can be reopened with
 `s`. On narrow terminals the two panes stack vertically.
 
-In the **Flash** pane, Tab moves between Browse, Destination and the
-path-labelled Flash control. Arrow keys preview the highlighted destination without selecting it;
-Enter explicitly selects one destination and focuses Flash when the image and
-capacity are ready. The warning and exact device path are shown together. On
+In the **Flash** pane, Tab/Shift-Tab reaches Browse, Destination and the
+path-labelled Flash control from either pane. Arrow keys preview the highlighted
+destination without selecting it; Enter explicitly selects one destination and
+focuses Flash when the image and capacity are ready. The warning and exact device path are shown together. On
 the focused Flash action, a single fresh Enter is observed directly by the
 privileged helper while the TUI is frozen on the rendered warning; queued
 repeats are flushed, Escape cancels and navigation keys are forwarded without a
@@ -132,15 +132,19 @@ Save-only results report the saved location and never show card-removal advice.
 In the **Customise** pane, Up/Down selects an overlay row with a light
 highlight; Enter grabs it with a bright highlight so Up/Down reorders it, Esc
 accepts the new position and returns to the light selection, and Del removes
-the selected overlay. The buttons bar contains only Add and Preview when not
-reordering; while reordering it is replaced by a compact single-line hint.
-View/Change and Save actions use the same solid marmalade/rtop button style as
-the modal Yes/No controls. Saving publishes a new non-colliding output name such as
-`demo-custom.img` or `demo-custom-2.img`, verifies the bytes and sidecars, clears
-only the applied draft and selects the copy on Flash without replaying overlays.
-`f` opens the effective image filesystem popup (`Del` stages reversible
-deletions, `u` undoes them, `d` opens changes, `e` exports a final removal
-manifest). `d` opens the searchable changes popup with All, Added, Modified,
+the selected overlay. Adding the same canonical overlay directory twice is
+refused with a notice and does not change the list or replan. The buttons bar
+contains only Add and Preview when not reordering; while reordering it is
+replaced by a compact single-line hint (`↑↓ move  Esc confirm  Del delete`).
+Overlay rows show compact ellipsised directory basenames separated from the
+Changes column. The Image filesystem summary expands to fit every warning and
+missing-library line instead of clipping them. View/Change and Save actions use
+the same solid marmalade/rtop button style as the modal Yes/No controls. Saving
+publishes a new non-colliding output name such as `demo-custom.img` or
+`demo-custom-2.img`, verifies the bytes and sidecars, clears only the applied
+draft and selects the copy on Flash without replaying overlays. `f` opens the
+effective image filesystem popup (`Del` stages reversible deletions, `u` undoes
+them, `d` opens changes, `e` exports a final removal manifest). `d` opens the searchable changes popup with All, Added, Modified,
 Deleted and Conflicts tabs; Enter on a change shows a bounded unified text diff
 or binary metadata. `i` opens image details or the selected destination's
 read-only media inspector (Overview, Partitions, Files); in Files, Up/Down
@@ -151,10 +155,14 @@ snapshot without mounting media.
 - `Tab` / `Shift+Tab` — move focus across the visible controls in both panes.
 - `Arrow keys` — navigate lists, cards and scrollable details.
 - `Enter` — activate the focused control; on Destination it explicitly selects
-  one card (there is no default selection).
-- `Esc` — back, cancel, dismiss or Done; popup closing keys never leak to an
-  underlying destructive action. Escape during the armed Flash activation cancels
-  before writing.
+  one card (there is no default selection); on the overlay list it grabs the
+  selected row for Up/Down repositioning.
+- `Del` — removes the selected overlay when the overlay list is focused; inside
+  the filesystem popup it stages a reversible guest deletion.
+- `Esc` — back, cancel, dismiss or Done; on the overlay list in reorder mode it
+  accepts the new position and returns to light selection. Popup closing keys
+  never leak to an underlying destructive action. Escape during the armed Flash
+  activation cancels before writing.
 - `F1` — contextual help. `v` — scrollable diagnostics. `q` — quit when no
   write is active.
 - Browser: `p` edits a direct path, `~` opens home, `Ctrl+U` clears the path,

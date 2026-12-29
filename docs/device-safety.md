@@ -93,9 +93,9 @@ The trusted helper owns the final activation edge:
 
 The normal-user frontend binds the activation intent to the displayed path,
 full media snapshot, verified immutable image digest and size, and presentation
-generation. Selection, highlighting, image swaps, popup dismissal, tab change,
-replacement at the same path, cancellation and authorization refusal invalidate
-that intent. There is no typed device-path dialog and no second confirmation
+generation. Selection, highlighting, image swaps, popup dismissal, focus or panel
+change, replacement at the same path, cancellation and authorization refusal
+invalidate that intent. There is no typed device-path dialog and no second confirmation
 prompt. The image browser, overlay processing, composition and verification
 continue as the normal user.
 
@@ -139,7 +139,7 @@ negative tests passed.
 | Displayed warning | Fresh Enter observed by helper | Plain Press; helper-owned terminal event | One-shot activation; repeat input flushed |
 | Displayed warning | Esc / Ctrl+C | Helper-owned terminal event | Cancelled; zero writes; destination retained |
 | Displayed warning | Navigation key | Helper-owned terminal event | Forwarded to TUI; helper exits; zero writes |
-| Armed / selected | Release, Repeat, popup close, tab switch, stale generation | Same press must be fresh Press and current | No intent / cancelled |
+| Armed / selected | Release, Repeat, popup close, focus change, stale generation | Same press must be fresh Press and current | No intent / cancelled |
 | Armed | Image swap, media removal/replacement, identity/capacity/mount/topology change, auth refusal, cancellation | Recompute displayed binding and generation | Invalidate intent; return unselected |
 | Activated | Duplicate/replayed pipe message or malformed/tampered snapshot | Single SHA-256 bound snapshot, complete `verified` marker, no replay | Reject; zero writes |
 | Post-snapshot | Identity revalidation fails | Fresh card fingerprint scan required | Abort before pre-write gate; zero writes |

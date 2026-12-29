@@ -68,9 +68,10 @@ restoration. They require neither sudo nor a card reader.
   overwrite.
 - **TUI state** (`tui/app_ut.rs`) — browser enumeration only of opened
   directories, parent navigation, direct path entry, errors/cancellation,
-  image selection, overlay add/remove/reorder, plan recomputation, preview
-  navigation, overlay light/bright reorder with Enter/Esc/Del, conflict blocking,
-  explicit device selection, single-action
+  image selection, overlay add/remove/reorder, duplicate canonical-overlay
+  rejection, plan recomputation, preview navigation, overlay light/bright
+  reorder with Enter/Esc/Del, compact single-line reorder hint, conflict
+  blocking, explicit device selection, single-action
   binding and invalidation, cancellation without write, no automatic device
   selection, automatic inventory updates without preselecting or clearing
   matching identity, async image verification/generation rejection, async plan
@@ -84,7 +85,8 @@ restoration. They require neither sudo nor a card reader.
   glamour shell, powerline title, gradient slash rules, Yes/No selected button
   styling/underline, modal content, browser/preview/progress/diagnostics/help
   content, Glamour classic tabs for the media inspector, split Flash/Customise panes, rtop-style solid buttons and backend-loaded
-  Files listings/previews, filesystem/change popups, filtered search and
+  Files listings/previews, compact separated overlay directory names, dynamic
+  all-warning summary layout, filesystem/change popups, filtered search and
   text/binary inspection, progress fire-gradient meter, result screen,
   sanitized control characters, ASCII mode and small terminal sizes.
 
