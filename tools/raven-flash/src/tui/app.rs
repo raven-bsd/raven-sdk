@@ -1099,6 +1099,14 @@ impl App {
                 return;
             }
         }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let duplicate = self.draft.overlays.iter().any(|existing| {
+            fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == canonical
+        });
+        if duplicate {
+            self.notice = Some(format!("Overlay is already added: {}", path.display()));
+            return;
+        }
         self.overlay_moving = false;
         self.draft.overlays.push(path);
         self.draft.selected_overlay = self.draft.overlays.len().saturating_sub(1);

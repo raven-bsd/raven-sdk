@@ -1900,3 +1900,33 @@ fn media_inspector_discards_stale_and_replaced_snapshots() {
     assert!(app.notice.as_deref().unwrap().contains("inspector closed"));
     assert!(app.take_media_detail_request().is_none());
 }
+
+#[test]
+fn overlay_cannot_be_added_more_than_once() {
+    let (workspace, mut app) = ready_app(false);
+    assert_eq!(app.draft.overlays, vec![workspace.overlay_one.clone()]);
+    assert!(app.draft.plan.is_some());
+    let generation = app.draft_generation;
+
+    app.add_overlay(workspace.overlay_one.clone());
+    assert_eq!(app.draft.overlays.len(), 1);
+    assert_eq!(
+        app.draft_generation, generation,
+        "duplicate must not replan"
+    );
+    assert!(app.draft.plan.is_some());
+    assert!(app.notice.as_deref().unwrap().contains("already added"));
+
+    // Equivalent non-canonical spelling of the same directory is also refused.
+    let alternate = workspace.overlay_one.join(".");
+    assert!(alternate.is_dir());
+    app.add_overlay(alternate);
+    assert_eq!(app.draft.overlays.len(), 1);
+    assert_eq!(app.draft_generation, generation);
+    assert!(app.notice.as_deref().unwrap().contains("already added"));
+
+    // A distinct overlay directory is still accepted.
+    app.add_overlay(workspace.overlay_two.clone());
+    assert_eq!(app.draft.overlays.len(), 2);
+    assert_eq!(app.draft.overlays[1], workspace.overlay_two);
+}
